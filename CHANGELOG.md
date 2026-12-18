@@ -5,13 +5,22 @@
 
 ## [Unreleased]
 
+### Added
+- **停止词即时刹车两层判定**（`add-immediate-stop-brake`）：层 1 正则快路——执行中 delta 流检出句首「停/停止/stop」进入 400ms 缓冲，静默即刹（<1s，对照旧 1-3s）；层 2 语义慢路——含停字的歧义句由 qwen3.8-flash 结构化判定 {STOP|CONTINUE}，超时回退精确匹配；`--no-stop-instant` 保底；刹车统计汇总行
+- **会话日志留存**（`add-test-run-logs`）：每次会话 tee 双写落盘 `logs/run-<时间戳>.log`，完整决策链（闸门判定/ASR 原文/执行轮次/刹车/层 2 判定）事后可回放；保留最近 100 个自动清理；`--no-log`/`--log-dir` 可调
+- 测试基建：`--fake-busy` 假任务占位、`--wav`/`--wav2` 分段接力喂入（离线复现"执行中说话"）、`run_test.py`/`regress_wav.py` 回归脚本、TTS 合成测试语料
+
+### Fixed
+- fire() 内联 await 堵死 recv 循环：任务执行期间转写事件全部迟到，停止词判定被拖到任务结束后（改后台任务化，delta 执行期间持续流入）
+- gate() 单字「停」被"太短"守卫吞掉：停止词匹配提前到守卫之前，即时刹车快路可触达
+- 收尾挂死：服务端持续发非转写事件时 recv 永不超时，退出判定移入主循环体
+- wav 模式句边界丢失：speech_started/stopped 边界事件全模式启用；completed 后新 delta 视为新句
+
 ### Planned（已立项提案，进度见 STATUS.md）
-- `add-immediate-stop-brake`：停止词即时刹车两层判定——正则快路（400ms 缓冲）+ 语义慢路（{STOP|CONTINUE} 结构化判定），业界车载分层架构，方案已收敛待开工
 - `add-voiceprint-gate`：本地声纹门，非主人语音本地丢弃，不消耗 ASR
 - `multi-wake-config`：多唤醒词 + bridge.toml 配置化
 - `add-local-kws-wake`：本地关键词唤醒，唤醒词音频不出本地
 - `add-roi-crop-vision`：inspect ROI 裁剪省 vision token
-- `add-test-run-logs`：测试过程日志留存，每次会话自动落盘完整决策链（用户点名需求）
 - `memory-source-policy`（挂起，等决策）：记忆来源区分与 memory-bridge 开放口径
 
 ## [0.1.0] - 2026-12-18

@@ -1,14 +1,17 @@
 """
 direct voice control bridge — 对着麦克风说话，直接驱动 freefall 执行。
-版本 0.1.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
+版本 0.2.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
 
 耳朵 = Token Plan 实时模型 qwen-audio-3.0-realtime-plus 的云端 ASR (fun-asr)
 手   = freefall + qwen3.8-flash (视觉 + tool call)
 
 车机式双层闸门（业界标准做法：唤醒词 + 跟进窗口）：
   - 平时只听不响应：必须喊唤醒词（默认「电脑」）才执行，旁边人说话直接丢弃
-  - 唤醒/执行完任务后 90 秒内是跟进窗口，连续说话不用再喊唤醒词
-  - 任务执行中喊「停止/算了/取消」立即刹车；其他话在执行中直接忽略
+  - 唤醒/执行完任务后 25 秒内是跟进窗口，连续说话不用再喊唤醒词
+  - 停止词即时刹车两层判定（业界车载分层架构）：
+      层1 正则快路：执行中 delta 流检出句首「停/停止/stop」→ 400ms 缓冲，静默即刹(<1s)
+      层2 语义慢路：含停字的歧义句 → flash 结构化判定 {STOP|CONTINUE}，停顿停字不抢刹
+  - `--no-stop-instant` 退回纯句末判定
 
 用法：
   python voice_bridge.py                    # 真麦克风，真执行 (--live)
@@ -16,8 +19,9 @@ direct voice control bridge — 对着麦克风说话，直接驱动 freefall �
   python voice_bridge.py --wav x.wav        # 用 WAV 当麦克风 (测试)
   python voice_bridge.py --wake 小助手      # 自定义唤醒词
   python voice_bridge.py --wake ""          # 关闭唤醒门（全部响应，测试用）
+  python voice_bridge.py --fake-busy 8      # 假任务占位测试（离线验证刹车链路）
 """
-import argparse, asyncio, base64, json, os, re, subprocess, sys, wave, time
+import argparse, asyncio, base64, glob, json, os, re, subprocess, sys, traceback, urllib.request, wave, time
 from collections import deque
 import numpy as np
 import websockets
@@ -39,7 +43,46 @@ WAKE_JOIN_SEC = 10        # 唤醒词单独成句后的拼接窗口：10 秒内�
 # 停止词精确匹配（不子串匹配，防止"停下来看看菜单"这类长句误刹）
 STOP_WORDS = {"停止", "停", "停下", "停下来", "停一下", "停止吧", "别做了", "别动了", "别动",
               "算了", "算了别做了", "取消", "不用了", "打住", "stop", "cancel", "stop it"}
+# 即时刹车（业界车载分层判定）：层1 正则快路只认极短停止词（句首），词越多误触面越大；
+# 「别动了/算了取消」等复杂词留句末/层2 语义判定
+INSTANT_STOP_WORDS = ("停止", "stop", "停")   # 长词在前（startswith 匹配顺序）
+STOP_BUFFER_SEC = 0.4    # 层1 缓冲：检出后这么久无新内容才真刹（Cerence 犹豫检测思路，
+                         # 防「停下那个窗口」这种停顿刚好停在停字上的句子被抢刹）
 WAKE_PREFIX_FILLERS = ("嘿", "喂", "你好", "哈喽", "hi", "hey")  # 唤醒词前的语气词
+
+def _has_stop_trigger(norm):
+    """层2 触发条件：句子含「停」字或 stop（非精确停止词才值得花一次语义判定）。"""
+    return bool(re.search(r"停|stop", norm))
+
+def instant_stop_hit(norm):
+    """层1 快路：句首命中极短停止词返回该词，否则 None。norm 为剥唤醒词后的规范化文本。
+    只认句首——「打开停的车库」这类句中停字不走快路。"""
+    comp = re.sub(r"(.)\1+", r"\1", norm)  # 「停停停」→「停」
+    for w in INSTANT_STOP_WORDS:
+        if norm.startswith(w) or comp.startswith(w):
+            return w
+    return None
+
+# 层2 语义判定（语义判停，业界小分类器思路）：用规划模型结构化输出，只允许 STOP|CONTINUE
+SEM_URL = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
+SEM_MODEL = "qwen3.8-flash"
+
+def sem_stop_judge(text):
+    """同步阻塞调用，外层用 to_thread + wait_for 包超时。返回 True=STOP / False=CONTINUE。
+    网络/解析失败抛异常由调用方兜底（回退精确匹配 = 不刹）。"""
+    body = {"model": SEM_MODEL, "temperature": 0, "max_tokens": 4, "messages": [
+        {"role": "system",
+         "content": "你是语音助手的刹车判定器。用户的话里含「停」等字。判断这句话是在叫停"
+                    "当前正在执行的任务(STOP)，还是虽然含停字但实际想继续说话/做别的事情"
+                    "(CONTINUE)。只回答一个词：STOP 或 CONTINUE，不要任何其他内容。"},
+        {"role": "user", "content": text[:120]}]}
+    req = urllib.request.Request(SEM_URL, data=json.dumps(body).encode("utf-8"),
+                                 headers={"Content-Type": "application/json",
+                                          "Authorization": "Bearer " + KEY})
+    with urllib.request.urlopen(req, timeout=6) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    ans = (data["choices"][0]["message"]["content"] or "").strip().upper()
+    return "STOP" in ans
 
 def _norm_for_wake(text):
     """去首尾空白和标点，供唤醒/停止匹配。"""
@@ -51,9 +94,8 @@ def gate(text, busy, last_end, wake, now=None):
     """
     text = text.strip()
     now = now if now is not None else time.time()
-    if len(text) < 2:
-        return ("ignore", "", "太短")
-    # 停止词：精确匹配（可带唤醒词前缀），防止长句里带"停"字误触发
+    # 停止词：精确匹配（可带唤醒词前缀），防止长句里带"停"字误触发。
+    # 必须在"太短"守卫之前——即时刹车快路 fire 出来的整句就是单字「停」，不能被吞。
     norm = _norm_for_wake(text)
     bare = strip_wake(strip_wake_prefix(norm, wake), wake) if wake else norm
     if bare in STOP_WORDS:
@@ -61,6 +103,8 @@ def gate(text, busy, last_end, wake, now=None):
     comp = re.sub(r"(.)\1+", r"\1", bare)  # 压缩连续重复字：「停停停」→「停」
     if comp in STOP_WORDS:
         return ("stop", comp, "停止词(重复)")
+    if len(text) < 2:
+        return ("ignore", "", "太短")
     if busy:
         return ("ignore", "", "任务执行中")
     if wake:
@@ -228,6 +272,50 @@ def mem_record(task, ok, seconds):
     except Exception:
         return False
 
+# ---- 测试过程日志留存（openspec: run-logging）：每次会话 tee 双写落盘，事后可调试回放 ----
+LOG_KEEP = 100  # 保留最近 100 个会话日志，旧的自动清理
+
+class Tee:
+    """stdout 双写：终端照常滚，同时完整落盘（闸门判定/ASR 原文/执行轮次/刹车/层2 全入档）。
+    写失败静默降级，绝不影响主流程。"""
+    def __init__(self, fp, orig):
+        self.fp, self.orig = fp, orig
+
+    def write(self, s):
+        try:
+            self.fp.write(s)
+            self.fp.flush()
+        except Exception:
+            pass
+        return self.orig.write(s)
+
+    def flush(self):
+        try:
+            self.fp.flush()
+        except Exception:
+            pass
+        self.orig.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.orig, name)
+
+def setup_logging(log_dir):
+    """开会话日志并接管 stdout。返回日志路径；任何失败静默返回 None（不写就不写）。"""
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        logs = sorted(glob.glob(os.path.join(log_dir, "run-*.log")),
+                      key=os.path.getmtime, reverse=True)
+        for stale in logs[LOG_KEEP:]:
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
+        path = os.path.join(log_dir, "run-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
+        sys.stdout = Tee(open(path, "a", encoding="utf-8"), sys.stdout)
+        return path
+    except Exception:
+        return None
+
 class Bridge:
     def __init__(self, args):
         self.args = args
@@ -240,6 +328,9 @@ class Bridge:
         self.t0 = None            # 当前任务开始时间
         self.pending_wake = None  # 唤醒词单独成句的挂起时刻（拼接窗口用）
         self.tainted = False      # 本句是否开始于任务执行期间（执行中听到的话不执行）
+        # 即时刹车统计（层1/层2）
+        self.stat = {"instant_cand": 0, "instant_brake": 0, "sem_calls": 0, "sem_stop": 0}
+        self._wav_done_t = None  # 分段喂入完成时刻（收尾退出判定）
         # VAD 状态
         self.speaking = False
         self.last_loud = 0.0
@@ -288,6 +379,33 @@ class Bridge:
                 self.loop.call_soon_threadsafe(self.q.put_nowait, pcm)
                 self.pushed_sec += frames / SR
 
+    async def _feed_wavs(self, ws, files):
+        """分文件接力喂入：第 i 段喂完 commit 后，若还有下一段则等 busy 置位（上一段
+        已触发任务）再喂下一段。结束后标记 _wav_done_t 供主循环静默收尾退出。"""
+        try:
+            for i, f in enumerate(files):
+                pcm = wav_pcm(f)
+                print(f"[WAV{i+1}] {os.path.basename(f)} {len(pcm)/32000:.1f}s", flush=True)
+                for j in range(0, len(pcm), CHUNK):
+                    await ws.send(json.dumps({
+                        "type": "input_audio_buffer.append",
+                        "audio": base64.b64encode(pcm[j:j+CHUNK]).decode(),
+                    }))
+                    await asyncio.sleep(CHUNK / SR)
+                await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                print(f"[WAV{i+1}] commit 完成", flush=True)
+                if i < len(files) - 1:
+                    t0 = time.time()
+                    while not self.busy and time.time() - t0 < 20:
+                        await asyncio.sleep(0.05)
+                    print(f"[WAV] 下一段喂入（busy={self.busy}，等待 {time.time()-t0:.1f}s）", flush=True)
+                    await asyncio.sleep(0.3)  # 留出 delta 处理间隙
+            self._wav_done_t = time.time()
+            print("[WAV] 全部喂入完成", flush=True)
+        except Exception as e:
+            import traceback
+            print(f"[WAV feeder 异常] {type(e).__name__}: {e}\n{traceback.format_exc()}", flush=True)
+
     async def pump(self, ws):
         while True:
             pcm = await self.q.get()
@@ -334,6 +452,23 @@ class Bridge:
         else:
             print(f"  [提示] {reason}（当前没有任务在执行）", flush=True)
 
+    async def _fake_busy(self, seconds):
+        """测试模式：用真子进程（ping）假装任务执行中，供即时刹车离线端到端验证。"""
+        print(f"  [执行中] 假任务占位 {seconds}s（--fake-busy 测试模式）", flush=True)
+        p = subprocess.Popen(["ping", "-n", str(seconds + 1), "127.0.0.1"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proc = p
+        t0 = time.time()
+        try:
+            await asyncio.sleep(seconds)
+            rc = 0
+        finally:
+            if p.poll() is None:
+                p.kill()
+            self.proc = None
+        print(f"  [执行完] 假任务结束 | 耗时 {time.time()-t0:.1f}s", flush=True)
+        return rc
+
     async def _run_task(self, cleaned, src=""):
         """执行一个已过闸门的任务（召回记忆 → 执行 → 落档）。"""
         print(f"[听懂] {cleaned}", flush=True)
@@ -351,7 +486,10 @@ class Bridge:
         self.busy = True
         self.t0 = time.time()
         try:
-            rc = await asyncio.to_thread(self.execute, task_text)
+            if self.args.fake_busy:
+                rc = await self._fake_busy(self.args.fake_busy)
+            else:
+                rc = await asyncio.to_thread(self.execute, task_text)
         except Exception as e:
             print(f"  [执行失败] {e}", flush=True)
             rc = 1
@@ -367,6 +505,19 @@ class Bridge:
                 if mem_record(cleaned, rc == 0, elapsed):
                     print("  [记忆] 已落档(episodic, author=voice-bridge)", flush=True)
             print("[继续听...]", flush=True)
+
+    async def layer2_judge(self, text):
+        """层2 语义判定：True=STOP（刹）/ False=CONTINUE（丢）。超时/失败回退精确匹配结果=不刹。"""
+        self.stat["sem_calls"] += 1
+        print("  [层2] 句子含停字(非精确停止词) → 语义判定…", flush=True)
+        try:
+            stop = await asyncio.wait_for(asyncio.to_thread(sem_stop_judge, text), 8)
+        except Exception as e:
+            print(f"  [层2] 判定超时/失败({type(e).__name__}) → 回退精确匹配 → 不刹", flush=True)
+            return False
+        if stop:
+            self.stat["sem_stop"] += 1
+        return stop
 
     async def on_sentence(self, text, src=""):
         wake = self.args.wake
@@ -391,10 +542,24 @@ class Bridge:
         self.pending_wake = None  # 窗口过期或已有任务，恢复正常闸门
         action, cleaned, why = gate(text, self.busy, self.last_end, wake)
         print(f"\n[原文] {text}  <{why}{tag}>", flush=True)
+        trig = _has_stop_trigger(norm)
         if action == "ignore":
-            return  # 快速丢弃，不消耗任何模型调用
+            # busy 中含停字但非精确停止词 → 层2 语义判定（精确停止词已在 gate 里刹过）
+            if self.busy and trig and self.args.stop_instant:
+                if await self.layer2_judge(text):
+                    await self.stop_task("层2判定 STOP")
+                else:
+                    print("  [层2] CONTINUE → 丢弃不执行", flush=True)
+            return  # 其余快速丢弃，不消耗任何模型调用
         if action == "stop":
             await self.stop_task(cleaned)
+            return
+        # task：跟进窗口/无唤醒门模式下，含停字的句子先过层2，防「停下来看看菜单」被当任务执行
+        if trig and self.args.stop_instant and not why.startswith("唤醒"):
+            if await self.layer2_judge(text):
+                await self.stop_task("层2判定 STOP")
+                return
+            print("  [层2] CONTINUE → 丢弃不执行", flush=True)
             return
         await self._run_task(cleaned, src)
 
@@ -420,7 +585,9 @@ class Bridge:
             mode = 'DRY' if self.args.dry_run else 'LIVE'
             wake = self.args.wake or '(关闭)'
             print(f"[实时语音已连接] model={MODEL} asr=fun-asr(cloud) mode={mode}", flush=True)
-            print(f"[唤醒门] 喊「{wake}」或任务后{FOLLOWUP_SEC}秒内跟进；执行中喊「停止」刹车", flush=True)
+            print(f"[唤醒门] 喊「{wake}」或任务后{FOLLOWUP_SEC}秒内跟进；执行中喊「停/停止」即时刹车(<1s)", flush=True)
+            if not self.args.stop_instant:
+                print("[刹车] 即时刹车已关闭(--no-stop-instant)，退回句末判定", flush=True)
             if not self.args.mem:
                 print("[记忆] 已关闭（默认；--mem 开启 LMR 本地记忆）", flush=True)
             elif mem_online:
@@ -430,17 +597,13 @@ class Bridge:
 
             stream = None
             pump_task = None
+            feeder_task = None
             if self.args.wav:
-                pcm = wav_pcm(self.args.wav)
-                print(f"[WAV] {len(pcm)/32000:.1f}s", flush=True)
-                for i in range(0, len(pcm), CHUNK):
-                    await ws.send(json.dumps({
-                        "type": "input_audio_buffer.append",
-                        "audio": base64.b64encode(pcm[i:i+CHUNK]).decode(),
-                    }))
-                    await asyncio.sleep(CHUNK / SR)
-                await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
-                deadline = time.time() + 30
+                # 分段接力喂入：--wav 先喂并等它触发任务(busy)，再喂 --wav2 —— 才能离线
+                # 复现「执行中说话」的场景（一次性喂入时事件全在 busy 置位前涌到，测不了快路）
+                files = [self.args.wav] + ([self.args.wav2] if self.args.wav2 else [])
+                feeder_task = asyncio.create_task(self._feed_wavs(ws, files))
+                deadline = None
             else:
                 print("[麦克风已开] 说话即可；Ctrl+C 退出。", flush=True)
                 stream = sd.InputStream(samplerate=SR, channels=1, dtype="float32", callback=self.mic_cb)
@@ -455,44 +618,84 @@ class Bridge:
             fired = False         # 本句已触发过
             stop_pending = False  # 等待静默判定
             last_delta_t = 0.0
+            last_event_t = 0.0
+            fire_tasks = []       # 后台 fire 任务（退出前等待收尾）
+            after_completed = False  # completed 之后的新 delta 属于下一句（wav 模式无 speech_started 边界）
+            buf = float(self.args.stop_buffer)
+            instant_t = None      # 层1 缓冲起点（None=无即时刹车候选）
+            instant_word = None
 
-            async def fire(text, src):
-                nonlocal current, fired, stop_pending
+            def spawn_fire(text, src):
+                """fire 必须后台化：任务执行 8s 期间 recv 循环若内联 await fire 会被堵死，
+                delta 全部迟到，层1 快路永远看不到执行中的语音（离线测试实证）。"""
+                nonlocal fired, stop_pending, current, fire_tasks
                 fired = True
                 stop_pending = False
                 current = ""
-                # 执行中/收尾期开始的句子：转写完成事件往往拖到任务结束后才到，
-                # 不过滤会被跟进窗口放行成新任务（实测「等人要赔偿」事故）。
-                # 停止词例外——执行中喊停必须放行刹车。
-                if self.tainted:
-                    self.tainted = False  # 单句判定完即复位
-                    bare = strip_wake(strip_wake_prefix(_norm_for_wake(text), self.args.wake),
-                                      self.args.wake) if self.args.wake else _norm_for_wake(text)
-                    comp = re.sub(r"(.)\1+", r"\1", bare)
-                    if bare in STOP_WORDS or comp in STOP_WORDS:
-                        await self.on_sentence(text, src)  # 停止词放行
-                    else:
-                        print(f"  [过滤] 任务期间听到的话不执行: {text[:40]}", flush=True)
-                    return
-                await self.on_sentence(text, src)
+                t = asyncio.create_task(fire(text, src))
+                fire_tasks.append(t)
+
+            async def fire(text, src):
+                try:
+                    # 执行中/收尾期开始的句子：转写完成事件往往拖到任务结束后才到，
+                    # 不过滤会被跟进窗口放行成新任务（实测「等人要赔偿」事故）。
+                    # 停止词例外——执行中喊停必须放行刹车。
+                    if self.tainted:
+                        self.tainted = False  # 单句判定完即复位
+                        bare = strip_wake(strip_wake_prefix(_norm_for_wake(text), self.args.wake),
+                                          self.args.wake) if self.args.wake else _norm_for_wake(text)
+                        comp = re.sub(r"(.)\1+", r"\1", bare)
+                        if bare in STOP_WORDS or comp in STOP_WORDS:
+                            await self.on_sentence(text, src)  # 停止词放行
+                        elif self.args.stop_instant and _has_stop_trigger(bare):
+                            await self.on_sentence(text, src)  # 含停字 → 层2 语义判定
+                        else:
+                            print(f"  [过滤] 任务期间听到的话不执行: {text[:40]}", flush=True)
+                        return
+                    await self.on_sentence(text, src)
+                except Exception as e:
+                    print(f"  [fire异常] {type(e).__name__}: {e}", flush=True)
 
             try:
                 while True:
                     now = time.time()
-                    rx = 0.3 if (not self.args.wav and stop_pending) else (max(0.1, deadline - now) if deadline else None)
+                    # rx：层1 缓冲期短轮询 0.05s；wav 模式 0.3s 轮询（静默判定/收尾检查）；
+                    # 麦克风模式 stop_pending 时 0.3s，其余阻塞等事件
+                    rx = 0.05 if instant_t else (0.3 if (self.args.wav or (not self.args.wav and stop_pending)) else (max(0.1, deadline - now) if deadline else None))
                     try:
                         ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=rx))
                     except asyncio.TimeoutError:
+                        # 层1 缓冲到期：极短停止词后无新内容 → 真刹车（不等 QUIET_SEC，<1s 响应）
+                        # 真刹条件 = 缓冲到期 且 (服务端 VAD 说完 或 再宽限 1.5s 无事件兜底)
+                        # ——只看 delta 静默不够：长句首字是「停」时（停下来看看菜单）delta 间隙可能被误刹
+                        if instant_t and now - instant_t >= buf and (stop_pending or now - instant_t >= buf + 1.5):
+                            print(flush=True)
+                            instant_t = None
+                            self.stat["instant_brake"] += 1
+                            print(f"  [即时刹车] {buf:.1f}s 无后续内容 → 触发", flush=True)
+                            spawn_fire(current, "即时刹车")
+                            continue
                         if self.args.wav:
-                            # 退出前先做静默判定：有累积转写且已静默 → 触发
+                            # 静默判定：有累积转写且已静默 → 触发
                             if current.strip() and not fired and time.time() - last_delta_t > QUIET_SEC:
                                 print(flush=True)
-                                await fire(current, "静默")
-                            break
+                                instant_t = None  # 静默路径接管，撤销即时刹车候选
+                                spawn_fire(current, "静默")
+                            # 喂入完成且事件静默 → 收尾退出
+                            elif self._wav_done_t and time.time() - self._wav_done_t > 8 and not instant_t:
+                                break
+                            continue
                         # 麦克风模式：说完后 delta 静默超阈值 → 用累积文本触发（completed 不来的兜底）
                         if stop_pending and not fired and current.strip() and now - last_delta_t > QUIET_SEC:
-                            await fire(current, "静默")
+                            instant_t = None  # 静默路径接管，撤销即时刹车候选
+                            spawn_fire(current, "静默")
                         continue
+                    last_event_t = time.time()
+                    # 收尾退出放主循环体：服务端可能持续发非转写事件，TimeoutError 永不来，
+                    # 只靠超时分支 break 会挂死（离线 runner 150s 超时实证）
+                    if self.args.wav and self._wav_done_t and not instant_t \
+                            and time.time() - self._wav_done_t > 12:
+                        break
                     t = ev.get("type", "")
                     if "input_audio_transcription.delta" in t:
                         # DashScope 实测：text=已稳定前缀，stash=最新增量段，两者拼接才是全句
@@ -504,27 +707,55 @@ class Bridge:
                         else:
                             d = d_stash or d_text
                         if d:
+                            if after_completed:      # completed 后的新 delta = 新句（wav 模式边界）
+                                after_completed = False
+                                fired = False
                             current = d
                             last_delta_t = time.time()
                             print(f"\r  [听…] {d[-60:]}", end="", flush=True)  # 实时滚字
+                            # 层1 快路：busy 且句首命中极短停止词 → 进入缓冲（静默即刹）
+                            if self.args.stop_instant and self.busy:
+                                bare = strip_wake(strip_wake_prefix(_norm_for_wake(d), wake), wake) if wake else _norm_for_wake(d)
+                                hit = instant_stop_hit(bare)
+                                if hit and instant_t is None:
+                                    instant_t = time.time()
+                                    instant_word = hit
+                                    self.stat["instant_cand"] += 1
+                                    print(f"\n  [即时刹车候选] 检出「{hit}」，{buf:.1f}s 内无后续内容即刹车", flush=True)
+                                elif instant_t is not None:
+                                    comp = re.sub(r"(.)\1+", r"\1", bare)
+                                    if bare != instant_word and comp != instant_word:
+                                        instant_t = None  # 缓冲内来了新内容 → 犹豫检测：不抢刹，交层2
+                                        print(f"\n  [即时刹车取消] 检出后续内容 → 整句交句末层2", flush=True)
                     elif "input_audio_transcription.completed" in t:
                         d = ev.get("transcript") or ev.get("text") or ""
+                        after_completed = True  # 之后的新 delta 属于下一句
                         if d and not fired:
                             print(flush=True)
-                            await fire(d, "completed")
-                    elif t == "input_audio_buffer.speech_started" and not self.args.wav:
+                            spawn_fire(d, "completed")
+                    elif t == "input_audio_buffer.speech_started":
                         fired = False; current = ""; stop_pending = False  # 新句开始，重置
+                        after_completed = False
+                        instant_t = None
                         self.tainted = self.busy  # 句子开始于任务执行期间 → 打污染标
-                    elif t == "input_audio_buffer.speech_stopped" and not self.args.wav:
-                        stop_pending = True  # VAD 判定说完，进入静默判定
+                    elif t == "input_audio_buffer.speech_stopped":
+                        stop_pending = True  # 服务端 VAD 判定说完，进入静默判定（层1 真刹也等这个）
                     if self.args.wav and not fired and current.strip() and time.time() - last_delta_t > QUIET_SEC:
                         print(flush=True)
-                        await fire(current, "静默")
+                        spawn_fire(current, "静默")
             finally:
+                if feeder_task:
+                    feeder_task.cancel()
                 if pump_task:
                     pump_task.cancel()
+                if fire_tasks:  # 等后台 fire 收尾（层2 判定最多 8s）
+                    await asyncio.wait(fire_tasks, timeout=10)
                 if stream:
                     stream.stop(); stream.close()
+                s = self.stat
+                if s["instant_cand"] or s["sem_calls"]:
+                    print(f"[刹车统计] 快路候选 {s['instant_cand']} 次 → 真刹 {s['instant_brake']} 次 | "
+                          f"层2语义 {s['sem_calls']} 次 → STOP {s['sem_stop']} 次", flush=True)
 
 def main():
     ap = argparse.ArgumentParser()
@@ -534,15 +765,31 @@ def main():
     ap.add_argument("--no-vad", action="store_true", help="关闭本地静音拦截(全部帧上云，调试用)")
     ap.add_argument("--vad-thr", type=float, default=0.010, help="静音阈值RMS(默认0.010)")
     ap.add_argument("--mem", action="store_true", help="开启 LMR 记忆(召回+落档)；默认关闭，稳定后再开放")
+    ap.add_argument("--stop-instant", action=argparse.BooleanOptionalAction, default=True,
+                    help="即时刹车两层判定(默认开)；--no-stop-instant 退回纯句末判定")
+    ap.add_argument("--stop-buffer", type=float, default=STOP_BUFFER_SEC,
+                    help=f"层1 缓冲秒数(默认{STOP_BUFFER_SEC})：检出停止词后静默这么久才真刹")
+    ap.add_argument("--fake-busy", type=int, default=0, metavar="N",
+                    help="测试模式：用假任务占位 N 秒（不跑 freefall，供即时刹车离线验证）")
+    ap.add_argument("--wav2", help="第二段 WAV：第一段触发任务进入 busy 后才喂入（模拟执行中说话）")
+    ap.add_argument("--no-log", action="store_true", help="关闭会话日志落盘")
+    ap.add_argument("--log-dir", default=os.path.join(HERE, "logs"), help="会话日志目录(默认 ./logs)")
     args = ap.parse_args()
     global VAD_THR
     VAD_THR = args.vad_thr
     if not KEY:
         print("错误: TOKEN_PLAN_API_KEY 未设置"); sys.exit(1)
+    log_path = None if args.no_log else setup_logging(args.log_dir)
+    if log_path:
+        print(f"[日志] 本次会话全量落盘: {log_path}", flush=True)
     try:
         asyncio.run(Bridge(args).run())
+        print("[退出] 会话正常结束")
     except KeyboardInterrupt:
         print("\n已停止。")
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

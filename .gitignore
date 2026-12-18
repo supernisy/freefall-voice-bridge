@@ -12,3 +12,9 @@ SHA256SUMS
 asr_req*.json
 runs/
 logs/ 
+
+# TTS 测试语料中间产物与本地测试输出
+tts_*.mp3
+test*_result.txt
+test*.log
+*.err

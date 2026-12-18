@@ -64,12 +64,12 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 
 需求以 OpenSpec 提案管理，实时进度见 [STATUS.md](STATUS.md)：
 
-- [ ] `add-immediate-stop-brake` — 停止词即时刹车两层判定：正则快路（400ms 缓冲）+ 语义慢路（{STOP|CONTINUE}），方案已定待开工
+- [x] `add-immediate-stop-brake` — 停止词即时刹车两层判定：正则快路（400ms 缓冲）+ 语义慢路（{STOP|CONTINUE}）✅ v0.2.0
 - [ ] `add-voiceprint-gate` — 本地声纹门（resemblyzer）：区分说话人，只听主人的
 - [ ] `multi-wake-config` — 多唤醒词 + bridge.toml 配置化
 - [ ] `add-local-kws-wake` — 本地关键词唤醒，唤醒词音频不出本地
 - [ ] `add-roi-crop-vision` — inspect ROI 裁剪省 vision token
-- [ ] `add-test-run-logs` — 测试过程日志留存：每次会话自动落盘完整决策链，事后可调试回放
+- [x] `add-test-run-logs` — 测试过程日志留存：每次会话自动落盘完整决策链 ✅ v0.2.0
 - [x] LMR 记忆接口（默认关，`--mem` 开）；来源区分开放口径见提案 `memory-source-policy`（等决策）
 
 ## License

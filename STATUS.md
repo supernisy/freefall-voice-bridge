@@ -13,16 +13,18 @@
 | `memory-bridge` | LMR 本地语义记忆接口（召回注入+落档），**默认关闭**（`--mem` 开启） | ✅ 已交付 |
 | `capture-config` | 截图档位 1280x800（freefall.toml 钉住，JPEG q70，fps 4） | ✅ 已交付 |
 
-## 📋 待办需求（5 个提案，进度 0%，按建议顺序）
+## 📋 待办需求（进度实时更新）
 
 | # | 提案 | 一句话 | 规格域 | 依赖/前置 | 进度 |
 |---|---|---|---|---|---|
-| 1 | `add-immediate-stop-brake` | 停止词即时刹车**两层判定**：正则快路（400ms 缓冲）+ 语义慢路（{STOP\|CONTINUE}），业界分层架构，**方案已定待开工** | voice-gate | 无，收益/成本比最高，建议先做 | 0/9 |
+| 1 | `add-immediate-stop-brake` | 停止词即时刹车两层判定：正则快路（400ms 缓冲）+ 语义慢路（{STOP\|CONTINUE}），**已实现+离线端到端验证 ✅，真麦克风待日常复核** | voice-gate | — | 9/9 |
 | 2 | `add-voiceprint-gate` | 本地声纹门：只听主人的，非主人语音本地丢弃 | voice-gate | 无 | 0/8 |
 | 3 | `multi-wake-config` | 多唤醒词 + bridge.toml 配置化 | voice-gate | 无；与声纹门组合支持多用户 | 0/4 |
 | 4 | `add-local-kws-wake` | 本地 KWS 唤醒：唤醒词音频不出本地，ASR 再省一大截 | audio-ingestion | 建议在声纹门之后 | 0/7 |
 | 5 | `add-roi-crop-vision` | inspect ROI 裁剪省 vision token（长任务收益最大） | task-execution | 无，独立 | 0/5 |
-| 6 | `add-test-run-logs` | 测试过程日志留存：每次会话自动落盘完整决策链，事后可调试回放（用户点名需求） | run-logging | 无，纯旁路不改执行逻辑 | 0/5 |
+| 6 | `add-test-run-logs` | 测试过程日志留存：每次会话自动落盘完整决策链，**已实现+验证 ✅**（tee 双写、留 100 个、--no-log 可关） | run-logging | — | 5/5 |
+
+> #1 #6 完成后走 `openspec archive` 归档（真麦克风复核后），CHANGELOG 已记 0.2.0。下一个建议：**②声纹门**。
 
 ## ⏸️ 挂起（等用户决策）
 
