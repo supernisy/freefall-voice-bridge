@@ -1,7 +1,17 @@
 # Changelog
 
 本仓库所有用户可见的变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/)。
-内部推演与决策依据不在这里，进 openspec/changes/ 的 proposal 与任务清单。
+需求管理走 openspec：活跃提案见 `openspec/changes/`，进度速览见 [STATUS.md](STATUS.md)，归档提案见 `openspec/changes/archive/`。
+
+## [Unreleased]
+
+### Planned（已立项提案，进度见 STATUS.md）
+- `add-immediate-stop-brake`：停止词流式即时刹车，不等转写完成（延迟 1-3s → <1s）
+- `add-voiceprint-gate`：本地声纹门，非主人语音本地丢弃，不消耗 ASR
+- `multi-wake-config`：多唤醒词 + bridge.toml 配置化
+- `add-local-kws-wake`：本地关键词唤醒，唤醒词音频不出本地
+- `add-roi-crop-vision`：inspect ROI 裁剪省 vision token
+- `memory-source-policy`（挂起，等决策）：记忆来源区分与 memory-bridge 开放口径
 
 ## [0.1.0] - 2026-12-18
 
@@ -17,7 +27,7 @@
 - 截图档位配置 `config/freefall.toml`：固定 1280x800 档（vision token 与精度平衡）
 - LMR 记忆接口（默认关闭，`--mem` 开启）：letme-remember 本地语义召回注入 + 任务落档
 - 双击入口 `VOICE-LIVE.bat` / `VOICE-DRY.bat` / `TRY-THIS.bat`，命令行复用 `run-freefall.sh`
-- OpenSpec 需求管理（openspec/）与本变更日志
+- OpenSpec 需求管理（5 个能力规格基线 + 提案流程）与本变更日志
 
 ### Fixed
 - 唤醒词单独成句被丢弃导致拆句失败（「电脑」+「帮我打开计算器」必须一口气说完）

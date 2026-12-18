@@ -1,0 +1,41 @@
+# 项目进度看板（STATUS）
+
+> 实时状态速览。细看单个需求：`openspec change show <名称>`；交互式面板：`openspec view`；命令行清单：`openspec list`。
+> 规则：需求一律走 openspec change 提案 → 任务清单（tasks.md 勾选即进度）→ 完成后 `openspec archive` 归档 → CHANGELOG 记一条。
+
+## ✅ 已交付（v0.1.0，2026-12-18）
+
+| 能力规格 | 内容 | 状态 |
+|---|---|---|
+| `voice-gate` | 唤醒门（句首匹配+挂起拼接10s）、跟进窗口25s、停止词重复压缩、执行中过滤 | ✅ 已交付 |
+| `audio-ingestion` | 本地能量 VAD（省 60-80% 音频量）、流式触发状态机（delta 拼接+静默兜底）、实时 WS 转写 | ✅ 已交付 |
+| `task-execution` | qwen3.8-flash 规划、max-turns 8 兜底、逐行流式展示、自主结束循环 | ✅ 已交付 |
+| `memory-bridge` | LMR 本地语义记忆接口（召回注入+落档），**默认关闭**（`--mem` 开启） | ✅ 已交付 |
+| `capture-config` | 截图档位 1280x800（freefall.toml 钉住，JPEG q70，fps 4） | ✅ 已交付 |
+
+## 📋 待办需求（5 个提案，进度 0%，按建议顺序）
+
+| # | 提案 | 一句话 | 规格域 | 依赖/前置 | 进度 |
+|---|---|---|---|---|---|
+| 1 | `add-immediate-stop-brake` | 停止词流式即时刹车，不等转写完成（1-3s → <1s） | voice-gate | 无，收益/成本比最高，建议先做 | 0/6 |
+| 2 | `add-voiceprint-gate` | 本地声纹门：只听主人的，非主人语音本地丢弃 | voice-gate | 无 | 0/8 |
+| 3 | `multi-wake-config` | 多唤醒词 + bridge.toml 配置化 | voice-gate | 无；与声纹门组合支持多用户 | 0/4 |
+| 4 | `add-local-kws-wake` | 本地 KWS 唤醒：唤醒词音频不出本地，ASR 再省一大截 | audio-ingestion | 建议在声纹门之后 | 0/7 |
+| 5 | `add-roi-crop-vision` | inspect ROI 裁剪省 vision token（长任务收益最大） | task-execution | 无，独立 | 0/5 |
+
+## ⏸️ 挂起（等用户决策）
+
+| 事项 | 卡在哪 |
+|---|---|
+| `memory-source-policy`（记忆来源区分与开放） | 需用户拍板注入口径：对话记忆 vs 工具背景记忆各注入什么、预算多少。确认后才能把 memory-bridge 默认打开 |
+
+## 常用命令
+
+```bash
+openspec list                 # 活跃提案清单
+openspec view                 # 交互式面板
+openspec change show add-voiceprint-gate   # 看单个提案
+openspec validate --all --strict           # 全量校验（提交前跑）
+```
+
+维护纪律：做需求先改 tasks.md 勾选 → 完成 `openspec archive <name>` → CHANGELOG 加条目 → 本看板同步 → push。

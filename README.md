@@ -62,9 +62,14 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 
 ## Roadmap
 
-- [ ] 本地声纹门（resemblyzer/ECAPA）：区分说话人，只听主人的
-- [ ] 记忆开放（`--mem` 默认关）：区分「对话记忆」与「背景工具记忆」两种来源
-- [ ] 停止词语音级即时刹车（不等整句转写完成）
+需求以 OpenSpec 提案管理，实时进度见 [STATUS.md](STATUS.md)：
+
+- [ ] `add-immediate-stop-brake` — 停止词流式即时刹车（不等整句转写完成，1-3s → <1s）
+- [ ] `add-voiceprint-gate` — 本地声纹门（resemblyzer）：区分说话人，只听主人的
+- [ ] `multi-wake-config` — 多唤醒词 + bridge.toml 配置化
+- [ ] `add-local-kws-wake` — 本地关键词唤醒，唤醒词音频不出本地
+- [ ] `add-roi-crop-vision` — inspect ROI 裁剪省 vision token
+- [x] LMR 记忆接口（默认关，`--mem` 开）；来源区分开放口径见提案 `memory-source-policy`（等决策）
 
 ## License
 
