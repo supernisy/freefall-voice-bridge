@@ -55,6 +55,21 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `VOICE-DRY.bat` 只打印会做什么不动鼠标；参数：`--wake`（换唤醒词）、`--mem`（开记忆）、
 `--vad-thr`（静音阈值）、`--no-vad`（关 VAD 调试）、`--wav x.wav`（离线测试）。
 
+### 声纹门（只听主人的）
+
+本地说话人识别（resemblyzer d-vector，纯 CPU）：非主人的指令在执行前被丢弃。
+首次使用需注册（真人在场，读 5 句话）：
+
+```bash
+python vp_gate.py enroll               # 录 5 句生成声纹 ~/.freefall-bridge/voiceprint.npz
+python vp_gate.py enroll --non-owner 3 # 可选：再录 3 段旁人/电视声，自动校准阈值
+python vp_gate.py check                # 查看注册状态
+python vp_gate.py test x.wav           # 测一段音频的相似度
+```
+
+注册后 `VOICE-LIVE.bat` 启动即生效；`--no-vp` 关闭、`--vp-thr 0.7` 调阈值。
+未注册/声音太短/模型异常时自动放行，不会把主人锁在外面。
+
 ## 需求管理
 
 - `openspec/` — 规格 baseline（specs/）+ 变更提案（changes/），OpenSpec CLI 工作流
@@ -65,7 +80,7 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 需求以 OpenSpec 提案管理，实时进度见 [STATUS.md](STATUS.md)：
 
 - [x] `add-immediate-stop-brake` — 停止词即时刹车两层判定：正则快路（400ms 缓冲）+ 语义慢路（{STOP|CONTINUE}）✅ v0.2.0
-- [ ] `add-voiceprint-gate` — 本地声纹门（resemblyzer）：区分说话人，只听主人的
+- [x] `add-voiceprint-gate` — 本地声纹门（resemblyzer）：区分说话人，只听主人的 ✅ v0.3.0（待真人注册复核）
 - [ ] `multi-wake-config` — 多唤醒词 + bridge.toml 配置化
 - [ ] `add-local-kws-wake` — 本地关键词唤醒，唤醒词音频不出本地
 - [ ] `add-roi-crop-vision` — inspect ROI 裁剪省 vision token

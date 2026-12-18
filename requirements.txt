@@ -3,3 +3,14 @@
 numpy
 websockets
 sounddevice
+
+# 可选：本地声纹门（--vp 默认开，不装则自动跳过）
+# 注意 Windows 下 webrtcvad 无官方 wheel，用 webrtcvad-wheels 预编译包代替
+# resemblyzer 用 --no-deps 安装（其声明的 webrtcvad 依赖名与 wheels 包不匹配）
+resemblyzer
+webrtcvad-wheels
+librosa
+scipy
+matplotlib
+edge-tts   # 测试语料合成（可选）
+soundfile  # 测试语料处理（可选）

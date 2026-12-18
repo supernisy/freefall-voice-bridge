@@ -26,6 +26,7 @@ from collections import deque
 import numpy as np
 import websockets
 import sounddevice as sd
+from vp_gate import load_profile, check as vp_check  # 声纹门（resemblyzer 懒加载，不拖启动）
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREEFFALL_DIR = os.path.join(HERE, "src-freefall")
@@ -330,6 +331,11 @@ class Bridge:
         self.tainted = False      # 本句是否开始于任务执行期间（执行中听到的话不执行）
         # 即时刹车统计（层1/层2）
         self.stat = {"instant_cand": 0, "instant_brake": 0, "sem_calls": 0, "sem_stop": 0}
+        # 声纹门（提案 add-voiceprint-gate）：说话期间旁路累积整段，fire 前判说话人
+        self.cur_utt = []          # float32 帧累积（封顶 10s）
+        self.cur_utt_ready = False
+        self.vp_prof = None        # 声纹档案（run 时懒加载）
+        self.vp_stat = {"checked": 0, "blocked": 0}
         self._wav_done_t = None  # 分段喂入完成时刻（收尾退出判定）
         # VAD 状态
         self.speaking = False
@@ -354,11 +360,15 @@ class Bridge:
         if self.speaking:
             self.loop.call_soon_threadsafe(self.q.put_nowait, pcm)
             self.pushed_sec += frames / SR
+            # 声纹旁路：说话期间累积整段（封顶 10s），供 fire 前说话人判定
+            if sum(len(x) for x in self.cur_utt) < SR * 10:
+                self.cur_utt.append(mono)
             if rms >= VAD_THR:
                 self.last_loud = now
             elif now - self.last_loud > VAD_RELEASE:
                 self.speaking = False
                 self.preroll.clear()
+                self.cur_utt_ready = len(self.cur_utt) >= int(SR * 0.5)
                 print(f"  [VAD] 静音停推（本次推 {self.pushed_sec:.1f}s / 本地拦截 {self.skipped_sec:.1f}s）", flush=True)
         else:
             self.preroll.append(pcm)
@@ -370,6 +380,8 @@ class Bridge:
             if rms >= VAD_THR:
                 self.speaking = True
                 self.last_loud = now
+                self.cur_utt = [mono]      # 新句开始，声纹旁路重置
+                self.cur_utt_ready = False
                 print(f"  [VAD] 检测到说话 → 开始推送（此前本地拦截 {self.skipped_sec:.1f}s）", flush=True)
                 for pre in self.preroll:
                     self.loop.call_soon_threadsafe(self.q.put_nowait, pre)
@@ -470,7 +482,24 @@ class Bridge:
         return rc
 
     async def _run_task(self, cleaned, src=""):
-        """执行一个已过闸门的任务（召回记忆 → 执行 → 落档）。"""
+        """执行一个已过闸门的任务（声纹门 → 召回记忆 → 执行 → 落档）。"""
+        # 声纹门（提案 add-voiceprint-gate）：非主人语音丢弃，不执行。
+        # 只在麦克风模式且已注册时生效；停止词路径不经过这里（执行中刹车不受限，安全侧取舍）。
+        if self.args.vp and not self.args.wav and self.cur_utt_ready:
+            audio = np.concatenate(self.cur_utt).reshape(-1)
+            self.cur_utt_ready = False
+            try:
+                ok, sim, why = await asyncio.wait_for(
+                    asyncio.to_thread(vp_check, audio, self.vp_prof), 10)
+            except Exception as e:
+                ok, sim, why = True, 0.0, f"判定异常放行({type(e).__name__})"
+            self.vp_stat["checked"] += 1
+            if not ok:
+                self.vp_stat["blocked"] += 1
+                print(f"  [声纹] 非主人声音(sim={sim:.3f}, {why}) → 丢弃", flush=True)
+                return
+            if sim > 0:
+                print(f"  [声纹] 主人(sim={sim:.3f}, {why})", flush=True)
         print(f"[听懂] {cleaned}", flush=True)
         # 执行前召回相关记忆（LMR 本地语义库，失败静默降级，绝不卡主流程）
         task_text = cleaned
@@ -565,6 +594,16 @@ class Bridge:
 
     async def run(self):
         self.loop = asyncio.get_running_loop()
+        # 声纹档案懒加载：--no-vp 或未注册时自动跳过
+        if self.args.vp:
+            self.vp_prof = load_profile()
+            if self.vp_prof is None:
+                print("[声纹] 未注册（python vp_gate.py enroll 注册后自动生效）", flush=True)
+            else:
+                if self.args.vp_thr:
+                    self.vp_prof["threshold"] = self.args.vp_thr
+                print(f"[声纹] 门已开 阈值={self.vp_prof['threshold']:.2f} "
+                      f"(注册于 {self.vp_prof.get('enrolled_at')}; --no-vp 关闭)", flush=True)
         # LMR 记忆服务：默认关闭；--mem 显式开启时才拉起
         mem_online = mem_serve_ensure() if self.args.mem else False
         async with websockets.connect(
@@ -756,6 +795,9 @@ class Bridge:
                 if s["instant_cand"] or s["sem_calls"]:
                     print(f"[刹车统计] 快路候选 {s['instant_cand']} 次 → 真刹 {s['instant_brake']} 次 | "
                           f"层2语义 {s['sem_calls']} 次 → STOP {s['sem_stop']} 次", flush=True)
+                v = self.vp_stat
+                if v["checked"]:
+                    print(f"[声纹统计] 判定 {v['checked']} 次 → 拦截 {v['blocked']} 次", flush=True)
 
 def main():
     ap = argparse.ArgumentParser()
@@ -764,6 +806,9 @@ def main():
     ap.add_argument("--wake", default="电脑", help="唤醒词(默认:电脑；传空字符串关闭唤醒门)")
     ap.add_argument("--no-vad", action="store_true", help="关闭本地静音拦截(全部帧上云，调试用)")
     ap.add_argument("--vad-thr", type=float, default=0.010, help="静音阈值RMS(默认0.010)")
+    ap.add_argument("--vp", action=argparse.BooleanOptionalAction, default=True,
+                    help="声纹门(默认开；未注册自动跳过；--no-vp 关闭)")
+    ap.add_argument("--vp-thr", type=float, default=None, help="声纹阈值覆盖(默认用注册时校准值)")
     ap.add_argument("--mem", action="store_true", help="开启 LMR 记忆(召回+落档)；默认关闭，稳定后再开放")
     ap.add_argument("--stop-instant", action=argparse.BooleanOptionalAction, default=True,
                     help="即时刹车两层判定(默认开)；--no-stop-instant 退回纯句末判定")

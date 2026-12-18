@@ -1,5 +1,7 @@
 """回归：voice_sample.wav 全链路 + gate 用例。"""
 import subprocess, sys, os
+HERE = os.path.dirname(os.path.abspath(__file__))
+os.chdir(HERE)
 env = dict(os.environ); env["PYTHONIOENCODING"] = "utf-8"
 r = subprocess.run([sys.executable, "voice_bridge.py", "--wav", "voice_sample.wav",
                     "--wake", "", "--dry-run"],

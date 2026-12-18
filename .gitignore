@@ -18,3 +18,6 @@ tts_*.mp3
 test*_result.txt
 test*.log
 *.err
+
+# torch 等大 wheel 本地安装包
+*.whl
