@@ -11,3 +11,4 @@ SHA256SUMS
 # 抓包调试产物
 asr_req*.json
 runs/
+logs/ 

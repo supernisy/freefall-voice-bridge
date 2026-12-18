@@ -6,11 +6,12 @@
 ## [Unreleased]
 
 ### Planned（已立项提案，进度见 STATUS.md）
-- `add-immediate-stop-brake`：停止词流式即时刹车，不等转写完成（延迟 1-3s → <1s）
+- `add-immediate-stop-brake`：停止词即时刹车两层判定——正则快路（400ms 缓冲）+ 语义慢路（{STOP|CONTINUE} 结构化判定），业界车载分层架构，方案已收敛待开工
 - `add-voiceprint-gate`：本地声纹门，非主人语音本地丢弃，不消耗 ASR
 - `multi-wake-config`：多唤醒词 + bridge.toml 配置化
 - `add-local-kws-wake`：本地关键词唤醒，唤醒词音频不出本地
 - `add-roi-crop-vision`：inspect ROI 裁剪省 vision token
+- `add-test-run-logs`：测试过程日志留存，每次会话自动落盘完整决策链（用户点名需求）
 - `memory-source-policy`（挂起，等决策）：记忆来源区分与 memory-bridge 开放口径
 
 ## [0.1.0] - 2026-12-18
