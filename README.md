@@ -1,0 +1,71 @@
+# freefall-voice-bridge
+
+语音直接控制电脑：**嘴巴说 → 云端转写 → 本地闸门 → freefall 动手**。
+基于开源 computer-use agent [freefall](https://github.com/walidboulanouar/freefall)，
+本仓库只做「语音进、闸门管、记忆挂」的桥接层，不改 freefall 源码。
+
+> 读者：想在自己 Windows 机器上复刻这套「车机式语音电脑助手」的人
+> 用途：安装、使用、二次开发的总入口
+
+## 架构
+
+```
+麦克风 ──► 本地能量 VAD（静音本地拦截，省 60-80% 音频量）
+       ──► Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
+       ──► 车机式闸门（唤醒词 + 跟进窗口 + 停止词 + 执行中过滤，纯文本规则零 token）
+       ──► freefall（planner=qwen3.8-flash 视觉+toolcall，decider=local 规则零 token）
+            └─ 截图固定 1280x800 档 + 变化门控（屏幕没变不截）
+       ──► （可选 --mem）letme-remember 本地语义记忆：执行前召回注入、执行后落档
+```
+
+设计原则：**能在本地规则解决的绝不进模型**——闸门、安全确认（decider=local）、
+VAD 三层全部零 token；模型调用只花在「听懂之后的动手」上。
+
+## 安装（Windows）
+
+```bash
+# 1. 本仓库
+git clone https://github.com/supernisy/freefall-voice-bridge.git
+cd freefall-voice-bridge
+
+# 2. 上游 freefall 源码（不改它的代码，只运行）
+git clone https://github.com/walidboulanouar/freefall.git src-freefall
+cd src-freefall
+uv venv .venv -p 3.12 && uv pip install -e .        # 主链路
+uv venv .venv312 -p 3.12 && uv pip install -r ../requirements.txt  # 语音桥依赖
+cp ../config/freefall.toml .                         # 截图档位配置（1280x800）
+cd ..
+
+# 3. Token Plan API Key（阿里云百炼 Token Plan 套餐）
+setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\Environment
+
+# 4. 双击 VOICE-LIVE.bat
+```
+
+## 用法（车机式三层闸门）
+
+| 动作 | 说法 | 说明 |
+|------|------|------|
+| 唤醒 | 「电脑，打开计算器」 | 唤醒词必须在句首 |
+| 唤醒+停顿 | 「电脑」→（10 秒内）「打开记事本」 | 挂起拼接，不用一口气说完 |
+| 连续指令 | 任务完成后 25 秒内直接说 | 跟进窗口，不用再喊唤醒词 |
+| 刹车 | 执行中喊「停止 / 停停停 / 算了 / 取消」 | 重复字压缩匹配，立即杀进程 |
+| 自言自语 | 任务期间说的闲话 | 自动过滤不执行（`[过滤]` 标记） |
+
+`VOICE-DRY.bat` 只打印会做什么不动鼠标；参数：`--wake`（换唤醒词）、`--mem`（开记忆）、
+`--vad-thr`（静音阈值）、`--no-vad`（关 VAD 调试）、`--wav x.wav`（离线测试）。
+
+## 需求管理
+
+- `openspec/` — 规格 baseline（specs/）+ 变更提案（changes/），OpenSpec CLI 工作流
+- `CHANGELOG.md` — 用户可见的变更记录（Keep a Changelog）
+
+## Roadmap
+
+- [ ] 本地声纹门（resemblyzer/ECAPA）：区分说话人，只听主人的
+- [ ] 记忆开放（`--mem` 默认关）：区分「对话记忆」与「背景工具记忆」两种来源
+- [ ] 停止词语音级即时刹车（不等整句转写完成）
+
+## License
+
+MIT

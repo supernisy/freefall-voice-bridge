@@ -1,0 +1,8 @@
+# freefall 本地档位配置（voice_bridge 启动时生效，工作目录配置）
+# 屏幕原生 2560x1600，规划端（qwen3.8-flash vision）看到的截图档位在此钉住：
+#   max_edge = 1280  → 长边压到 1280，即 1280x800 档（当前选定，精度与成本的平衡）
+#   max_edge = 1024  → 1024x640 档，vision token 再省约 35%，小字识别略降
+#   max_edge = 1600  → 1600x1000 档，更清晰，token 多花约 56%
+max_edge = 1280
+jpeg_quality = 70
+fps = 4.0

@@ -1,0 +1,5 @@
+# 语音桥依赖（装进 src-freefall/.venv312，Python 3.12）
+# freefall 主链路依赖见上游仓库 pyproject，由 `uv pip install -e .` 安装
+numpy
+websockets
+sounddevice

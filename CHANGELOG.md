@@ -1,0 +1,30 @@
+# Changelog
+
+本仓库所有用户可见的变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/)。
+内部推演与决策依据不在这里，进 openspec/changes/ 的 proposal 与任务清单。
+
+## [0.1.0] - 2026-12-18
+
+首个可用版本：语音直控电脑，从「小品级」到「车机式可用模块」。
+
+### Added
+- 实时语音桥 `voice_bridge.py`：Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr）→ freefall 执行（qwen3.8-flash 视觉+toolcall）
+- 车机式唤醒门：唤醒词句首匹配 + 语气词容忍 + 跟进窗口 + 停止词精确匹配，纯文本规则零 token
+- 唤醒挂起拼接：唤醒词单独成句后 10 秒内的下一句自动拼成完整指令
+- 本地能量 VAD 门：静音不推帧（实测省 60-80% 音频量），0.3s 预滚防吞字、0.6s 静音释放防截断
+- 执行中过滤：任务期间开始的句子一律不执行（停止词例外），杜绝随口话漏成新任务
+- 自主结束循环：planner 判 done 提前退出，max-turns 8 兜底；流式逐行实时展示
+- 截图档位配置 `config/freefall.toml`：固定 1280x800 档（vision token 与精度平衡）
+- LMR 记忆接口（默认关闭，`--mem` 开启）：letme-remember 本地语义召回注入 + 任务落档
+- 双击入口 `VOICE-LIVE.bat` / `VOICE-DRY.bat` / `TRY-THIS.bat`，命令行复用 `run-freefall.sh`
+- OpenSpec 需求管理（openspec/）与本变更日志
+
+### Fixed
+- 唤醒词单独成句被丢弃导致拆句失败（「电脑」+「帮我打开计算器」必须一口气说完）
+- 执行期间说的话在任务结束后漏成新任务误执行
+- 「停停停」等重复词未触发刹车（重复字压缩匹配）
+- 跟进窗口 90s 过宽放进闲聊 → 收紧至 25s（车机业界 10-30s 档）
+
+### Changed
+- planner 模型 qwen4-max → qwen3.8-flash（视觉+toolcall 均支持，单轮 4-6s → ~2s）
+- 停止词刹车即时杀 freefall 子进程；长句带「停」字不误触发
