@@ -10,7 +10,7 @@
 | `voice-gate` | 唤醒门（句首匹配+挂起拼接10s）、跟进窗口25s、停止词重复压缩、执行中过滤 | ✅ 已交付 |
 | `audio-ingestion` | 本地能量 VAD（省 60-80% 音频量）、流式触发状态机（delta 拼接+静默兜底）、实时 WS 转写 | ✅ 已交付 |
 | `task-execution` | qwen3.8-flash 规划、max-turns 8 兜底、逐行流式展示、自主结束循环 | ✅ 已交付 |
-| `memory-bridge` | LMR 本地语义记忆接口（召回注入+落档），**默认关闭**（`--mem` 开启） | ✅ 已交付 |
+| `memory-bridge` | 座舱管家记忆（v0.7.0）：双库四层（座舱库 L1~L3 / 个人库 L4）+ 声纹身份过滤 + 上云前预算/标签/意图控制；**默认 auto 开启**（`--mem auto\|full\|off`） | ✅ 已交付 |
 | `capture-config` | 截图档位 1280x800（freefall.toml 钉住，JPEG q70，fps 4） | ✅ 已交付 |
 
 ## 📋 待办需求（进度实时更新）
@@ -23,14 +23,20 @@
 | 4 | `add-local-kws-wake` | 本地 KWS 唤醒（sherpa-onnx 拼音关键词）：唤醒词音频不出本地，未命中全拦。**已实现+离线验证 ✅（30min 负样本误唤醒 0、本地拦截 100%、6 场景端到端 + 30/30 单测）；待真麦克风日常复核** | audio-ingestion | — | 7/7 |
 | 5 | `add-roi-crop-vision` | inspect ROI 裁剪省 vision token（虚拟子显示区域 + 320 缩略图 + 2 轮未命中回退）。**已实现+实测 ✅（图像 token -66.2%，5 轮总输入 -14.6%，成功率不变，默认开；21/21 单测）** | task-execution | — | 5/5 |
 | 6 | `add-test-run-logs` | 测试过程日志留存：每次会话自动落盘完整决策链，**已实现+验证 ✅**（tee 双写、留 100 个、--no-log 可关） | run-logging | — | 5/5 |
+| 7 | `memory-source-policy` | 对标座舱的电脑管家记忆口径（拍板 2026-12-20）：双库四层（座舱库 L1 偏好/L2 场景/L3 经历；个人库 L4 背景默认不注入）、声纹身份过滤（guest 零注入）、注入前预算 1024B+来源标签、口述「记住」写 L1、`--mem auto\|full\|off` 默认 auto。**已实现+端到端实测 ✅（32/32 单测 + 真实库零污染验证）** | memory-bridge | — | 8/8 |
+| 8 | `decouple-executor-port` | 执行器（手眼）钩子契约：`executors.py`（name/capabilities/run + 注册表）插拔，默认 freefall，未来预留 `skydive` 等升级版；语音层零改动换手。**已实现+验证 ✅（14/14 单测 + 回归 PASS）** | task-execution | — | 5/5 |
 
-> #1~#6 全部实现完成，待 #1/#4 真麦克风日常复核、#2 真人注册声纹后一起走 `openspec archive` 归档。剩余：`memory-source-policy`（挂起，等用户拍板记忆注入口径）。
+> #1~#8 全部实现完成，待 #1/#4 真麦克风日常复核、#2 真人注册声纹后一起走 `openspec archive` 归档。
 
-## ⏸️ 挂起（等用户决策）
+## ⏭️ 后续路线（未立项，等用户点名）
 
-| 事项 | 卡在哪 |
+| 方向 | 说明 |
 |---|---|
-| `memory-source-policy`（记忆来源区分与开放） | 需用户拍板注入口径：对话记忆 vs 工具背景记忆各注入什么、预算多少。确认后才能把 memory-bridge 默认打开 |
+| 语音会话工作记忆 | 短期指代上下文（「再大一点」「换一个」「刚才那个」）——车机记忆的灵魂，目前每句都是独立任务 |
+| 输入层细分 + 新 AI 接入 | 耳朵/ASR 响应延迟优化，多 realtime/ASR provider、多 planner 模型可切换 |
+| Harness 编排优化 | 用 Harness 方式组织整套「耳朵→闸门→记忆→手→播报」流程与评测 |
+| 座舱 ↔ 个人记忆意图转换 | 显式通道：座舱稳定偏好「晋升」为个人 semantic / 个人记忆提炼为座舱偏好（本期只留口径，不同步） |
+| `skydive` 升级适配器 | 待官方/更强 computer-use agent 可用后，在 `executors.py` 加一个适配器即可换手 |
 
 ## 常用命令
 

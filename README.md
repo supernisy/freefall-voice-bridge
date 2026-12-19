@@ -15,7 +15,7 @@
        ──► 车机式闸门（唤醒词 + 跟进窗口 + 停止词 + 执行中过滤，纯文本规则零 token）
        ──► freefall（planner=qwen3.8-flash 视觉+toolcall，decider=local 规则零 token）
             └─ 截图固定 1280 长边档 + 变化门控（屏幕没变不截）+ ROI 裁剪（inspect 过哪块下轮只送哪块 + 320 缩略图）
-       ──► （可选 --mem）letme-remember 本地语义记忆：执行前召回注入、执行后落档
+       ──► 座舱管家记忆（默认 auto）：双库四层（座舱库 L1~L3 / 个人库 L4）+ 声纹身份过滤 + 预算控制
 ```
 
 设计原则：**能在本地规则解决的绝不进模型**——闸门、安全确认（decider=local）、
@@ -52,7 +52,7 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 | 刹车 | 执行中喊「停止 / 停停停 / 算了 / 取消」 | 重复字压缩匹配，立即杀进程 |
 | 自言自语 | 任务期间说的闲话 | 自动过滤不执行（`[过滤]` 标记） |
 
-`VOICE-DRY.bat` 只打印会做什么不动鼠标；参数：`--wake`（换唤醒词，逗号分隔多个：`电脑,小助手`）、`--mem`（开记忆）、
+`VOICE-DRY.bat` 只打印会做什么不动鼠标；参数：`--wake`（换唤醒词，逗号分隔多个：`电脑,小助手`）、`--mem auto|full|off`（座舱记忆档位，默认 auto）、`--executor`（执行器适配，默认 freefall）、
 `--followup-sec`（跟进窗口）、`--stop-words`（停止词表）、`--vad-thr`（静音阈值）、`--no-vad`（关 VAD 调试）、`--wav x.wav`（离线测试）、
 `--kws on|off`（本地 KWS 唤醒门，默认 on；off 退回纯文本唤醒门）、`--kws-thr`（命中阈值，越大越严）、`--wav-mic`（离线模拟麦克风走 KWS+VAD 全链路）、
 `--roi on|off`（ROI 裁剪送视觉，默认 on）。
@@ -121,7 +121,8 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 - [ ] `add-local-kws-wake` — 本地关键词唤醒，唤醒词音频不出本地
 - [ ] `add-roi-crop-vision` — inspect ROI 裁剪省 vision token
 - [x] `add-test-run-logs` — 测试过程日志留存：每次会话自动落盘完整决策链 ✅ v0.2.0
-- [x] LMR 记忆接口（默认关，`--mem` 开）；来源区分开放口径见提案 `memory-source-policy`（等决策）
+- [x] 座舱管家记忆（v0.7.0，memory-source-policy）：双库四层（座舱库 L1~L3 / 个人库 L4）+ 声纹身份过滤 + 预算/标签/意图控制，`--mem auto`（默认）
+- [x] 执行器插拔契约（v0.8.0，decouple-executor-port）：`executors.py` 钩子，默认 freefall，可换未来升级版
 
 ## License
 

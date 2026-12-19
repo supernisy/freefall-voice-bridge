@@ -1,6 +1,6 @@
 """
 direct voice control bridge — 对着麦克风说话，直接驱动 freefall 执行。
-版本 0.5.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
+版本 0.8.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
 
 耳朵 = Token Plan 实时模型 qwen-audio-3.0-realtime-plus 的云端 ASR (fun-asr)
 手   = freefall + qwen3.8-flash (视觉 + tool call)
@@ -14,6 +14,9 @@ direct voice control bridge — 对着麦克风说话，直接驱动 freefall �
   - `--no-stop-instant` 退回纯句末判定
   - 本地 KWS 唤醒门（add-local-kws-wake）：唤醒词在本地音频层检测（sherpa-onnx），
       未命中音频不出本地（--kws off 退回纯文本唤醒门；模型缺失自动降级）
+  - 座舱记忆（memory-source-policy）：双库（座舱库 L1~L3 / 个人库 L4），
+      声纹身份过滤 + 意图/预算控上云；--mem auto|full|off（默认 auto）
+  - 执行器钩子（decouple-executor-port）：手眼经 executors.py 契约插拔（默认 freefall）
 
 用法：
   python voice_bridge.py                    # 真麦克风，真执行 (--live)
@@ -29,6 +32,9 @@ import numpy as np
 import websockets
 import sounddevice as sd
 from vp_gate import load_profile, check as vp_check  # 声纹门（resemblyzer 懒加载，不拖启动）
+from cabin_memory import (build_memory as mem_build, record_task as mem_record_task,
+                          try_remember as mem_try_remember, mem_serve_ensure)
+from executors import EXECUTORS, get_executor, available as executors_available
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREEFFALL_DIR = os.path.join(HERE, "src-freefall")
@@ -198,115 +204,7 @@ VAD_PREROLL = 0.3        # 触发前预推这么久的历史音频（防吞句�
 # ---- 本地 KWS 唤醒门（sherpa-onnx KeywordSpotter）：命中后冲刷预滚，含唤醒词本身一起上云 ----
 KWS_PREROLL_SEC = 2.0    # 未命中时本地保留的预滚时长（覆盖唤醒词 + 可能的语气词前缀）
 
-# ---- LMR 记忆接入（letme-remember，本地语义记忆库：执行前召回、执行后落档）----
-MEM_PY = "C:/letme-remember/mem.py"
-MEM_DATA = "C:\\Users\\super\\.letme-remember\\data"
-MEM_SERVE_PY = "C:\\Users\\super\\.workbuddy\\binaries\\python\\envs\\default\\Scripts\\python.exe"
-MEM_SERVE_LOG = os.path.expanduser("~/.workbuddy/hooks/lmr_serve.log")
-MEM_PORT = 7867
-MEM_LIMIT = 3      # 每次任务召回条数（进 planner prompt，条数克制省 token）
-MEM_BUDGET = 1024  # 注入记忆字节预算硬上限
-
-def _mem_port_up():
-    import socket
-    s = socket.socket()
-    s.settimeout(0.5)
-    try:
-        s.connect(("127.0.0.1", MEM_PORT))
-        return True
-    except OSError:
-        return False
-    finally:
-        s.close()
-
-def mem_serve_ensure():
-    """LMR 常驻召回服务不在线就后台拉起（向量模型加载约 8s，加载完自动可用）。"""
-    if _mem_port_up() or not os.path.isfile(MEM_PY):
-        return _mem_port_up()
-    try:
-        logf = open(MEM_SERVE_LOG, "a", encoding="utf-8")
-        subprocess.Popen([MEM_SERVE_PY, MEM_PY, "serve", "--data-dir", MEM_DATA],
-                         stdout=logf, stderr=logf,
-                         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-    except Exception:
-        pass
-    return False  # 刚拉起还没就绪，本轮召回自动走关键词兜底
-
-def mem_recall(query, limit=MEM_LIMIT, budget=MEM_BUDGET):
-    """执行前召回相关记忆。优先 7867 常驻服务（语义，毫秒级），失败降级
-    mem.py inject 纯关键词（零依赖毫秒级）。返回 (注入文本, 来源)。"""
-    if os.path.isfile(MEM_PY) and _mem_port_up():
-        import socket, time as _t
-        s = socket.socket()
-        s.settimeout(1.5)  # 冷启动首查询可能 >0.5s，放宽防误降级
-        try:
-            s.connect(("127.0.0.1", MEM_PORT))
-            s.sendall((json.dumps({"op": "recall", "query": query, "limit": limit}) + "\n").encode("utf-8"))
-            raw = b""
-            deadline = _t.monotonic() + 3.0
-            while b"\n" not in raw and _t.monotonic() < deadline:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                raw += chunk
-            resp = json.loads(raw.decode("utf-8", "ignore"))
-            if resp.get("ok"):
-                lines, total = [], 0
-                for it in sorted(resp.get("results", []),
-                                 key=lambda x: float(x.get("boost") or x.get("score") or 1.0),
-                                 reverse=True):
-                    ab = (it.get("abstract") or "").strip()
-                    if not ab:
-                        continue
-                    b = len(ab.encode("utf-8")) + 2
-                    if total + b > budget:
-                        break
-                    lines.append("- " + ab)
-                    total += b
-                if lines:
-                    return ("\n".join(lines), "语义")
-                return ("", "语义")
-        except Exception:
-            pass  # 服务异常 → 关键词兜底
-    # 兜底：本地纯关键词召回（零模型零网络）
-    if os.path.isfile(MEM_PY):
-        try:
-            env = dict(os.environ)
-            env["LMR_DISABLE_EMBEDDING"] = "1"
-            r = subprocess.run([sys.executable, MEM_PY, "inject", "--data-dir", MEM_DATA,
-                                "--query", query, "--limit", str(limit)],
-                               capture_output=True, text=True, encoding="utf-8",
-                               env=env, timeout=2.0)
-            txt = (r.stdout or "").strip()
-            if txt:
-                if len(txt.encode("utf-8")) > budget:
-                    txt = txt.encode("utf-8")[:budget].decode("utf-8", "ignore")
-                return (txt, "关键词")
-        except Exception:
-            pass
-    return ("", "无")
-
-def mem_record(task, ok, seconds):
-    """任务完成后落一条 episodic 候选记忆（author=voice-bridge，后续可在 LMR 蒸馏/清理）。
-    注意：LMR 拒收 []{} 富格式字符，文本一律用中文标点。"""
-    if not os.path.isfile(MEM_PY):
-        return False
-    stamp = time.strftime("%m月%d日 %H:%M")
-    res = "成功" if ok else "失败"
-    try:
-        r = subprocess.run([sys.executable, MEM_PY, "record", "--data-dir", MEM_DATA,
-                            "--type", "episodic", "--name", "voicebridge-%d" % int(time.time()),
-                            "--abstract", "%s 语音任务「%s」%s" % (stamp, task[:40], res),
-                            "--conclusion", "语音指令「%s」执行%s，耗时 %.0f 秒" % (task, res, seconds),
-                            "--reason", "voice-bridge 自动落档：任务执行结果，供后续召回与蒸馏",
-                            "--author", "voice-bridge"],
-                           capture_output=True, text=True, encoding="utf-8", timeout=15)
-        if r.returncode != 0:
-            print(f"  [记忆] 落档被拒: {(r.stderr or '').strip()[:120]}", flush=True)
-            return False
-        return True
-    except Exception:
-        return False
+# ---- LMR 记忆接入已迁入 cabin_memory.py（双库：座舱库 L1~L3 / 个人库 L4）----
 
 # ---- 测试过程日志留存（openspec: run-logging）：每次会话 tee 双写落盘，事后可调试回放 ----
 LOG_KEEP = 100  # 保留最近 100 个会话日志，旧的自动清理
@@ -549,39 +447,8 @@ class Bridge:
                 }))
 
     def execute(self, text):
-        """流式执行：逐行打印，用户能实时看到每一轮进度。"""
-        env = os.environ.copy()
-        env["OPENAI_COMPATIBLE_API_KEY"] = KEY
-        env["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
-        env["PYTHONUNBUFFERED"] = "1"
-        # ROI 裁剪补丁：PYTHONPATH 注入 roi_hook/sitecustomize.py（不改上游源码），FREEFALL_ROI=on|off
-        hook = os.path.join(HERE, "roi_hook")
-        prev_pp = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = hook + (os.pathsep + prev_pp if prev_pp else "")
-        env["FREEFALL_ROI"] = self.args.roi
-        cmd = [FREEFFALL_PY, "-m", "freefall", "run",
-               "--provider", "openai-compatible:qwen3.8-flash",
-               "--decider", "local", "--text", text, "--max-turns", "8"]
-        # --max-turns 8：多步长任务（Steam 级）3 轮会被腰斩；planner 判 done 会提前退出，简单任务不受影响
-        # --no-confirm: 关掉确认闸门，否则 press return / 输入类操作会被拦导致卡住(实测 "press denied")
-        cmd += ["--dry-run", "--no-tap"] if self.args.dry_run else ["--live", "--yes-live", "--no-confirm"]
-        print(f"  [执行中] 大脑=qwen3.8-flash 上限=8轮", flush=True)
-        p = subprocess.Popen(cmd, cwd=FREEFFALL_DIR, env=env,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, bufsize=1)
-        self.proc = p
-        t0 = time.time()
-        for line in p.stdout:
-            clean = re.sub(r"\x1b\[[0-9;]*m", "", line.rstrip())
-            # gate 行只在被拒时展示（allow 太刷屏），其余关键行实时滚动
-            if "gate:" in clean and not any(k in clean for k in ("deny", "refus", "blocked")):
-                continue
-            if any(k in clean for k in ("task:", "cmd ", "result:", "turn ", "error", "Error", "ROI")):
-                print("  " + clean[:175], flush=True)
-        rc = p.wait(timeout=180)
-        self.proc = None
-        print(f"  [执行完] 退出码 {rc} | 耗时 {time.time()-t0:.1f}s", flush=True)
-        return rc
+        """执行器钩子（executors.py 契约）：默认 freefall，可经 bridge.toml executor 替换。"""
+        return get_executor(self.args.executor).run(text, self)
 
     async def stop_task(self, reason):
         if self.proc and self.proc.poll() is None:
@@ -608,7 +475,9 @@ class Bridge:
         return rc
 
     async def _run_task(self, cleaned, src=""):
-        """执行一个已过闸门的任务（声纹门 → 召回记忆 → 执行 → 落档）。"""
+        """执行一个已过闸门的任务（声纹门 → 口述记住 → 召回记忆 → 执行 → 落档）。
+        identity: owner（默认/声纹判主人或未注册）| guest（声纹判非主人 → 不执行且记忆零注入）"""
+        identity = "owner"
         # 声纹门（提案 add-voiceprint-gate）：非主人语音丢弃，不执行。
         # 只在麦克风模式且已注册时生效；停止词路径不经过这里（执行中刹车不受限，安全侧取舍）。
         if self.args.vp and not self.args.wav and self.cur_utt_ready:
@@ -621,23 +490,43 @@ class Bridge:
                 ok, sim, why = True, 0.0, f"判定异常放行({type(e).__name__})"
             self.vp_stat["checked"] += 1
             if not ok:
+                identity = "guest"
                 self.vp_stat["blocked"] += 1
                 print(f"  [声纹] 非主人声音(sim={sim:.3f}, {why}) → 丢弃", flush=True)
                 return
             if sim > 0:
                 print(f"  [声纹] 主人(sim={sim:.3f}, {why})", flush=True)
         print(f"[听懂] {cleaned}", flush=True)
-        # 执行前召回相关记忆（LMR 本地语义库，失败静默降级，绝不卡主流程）
+        mem_on = self.args.mem != "off"
+        # 口述「记住…」：写座舱库 L1 偏好（author=user-direct），不执行桌面任务
+        if mem_on:
+            try:
+                res = await asyncio.to_thread(mem_try_remember, cleaned)
+            except Exception:
+                res = None
+            if res is not None:
+                ok_r, content = res
+                self.last_end = time.time()
+                if ok_r:
+                    print(f"  [记忆] 已记住偏好：{content}（座舱·L1，author=user-direct）", flush=True)
+                else:
+                    print(f"  [记忆] 记住失败：{content}（写入座舱库被拒）", flush=True)
+                print("[继续听...]", flush=True)
+                return
+        # 执行前召回：座舱库 L1~L3 + 个人库 L4（仅主人/显式意图/full），上云前控预算，失败静默
         task_text = cleaned
-        if self.args.mem:
-            mem_txt, mem_src = mem_recall(cleaned)
+        if mem_on:
+            try:
+                mem_txt, meta = await asyncio.to_thread(mem_build, cleaned, self.args.mem, identity)
+            except Exception:
+                mem_txt, meta = "", {"count": 0, "desc": "异常降级"}
             if mem_txt:
-                print(f"  [记忆] 命中 {len(mem_txt.splitlines())} 条({mem_src}):", flush=True)
+                print(f"  [记忆] 命中 {meta['count']} 条({meta['desc']}):", flush=True)
                 for ln in mem_txt.splitlines():
                     print(f"    {ln[:110]}", flush=True)
                 task_text = f"[相关记忆]\n{mem_txt}\n\n[本次任务] {cleaned}"
             else:
-                print(f"  [记忆] 无相关({mem_src})", flush=True)
+                print(f"  [记忆] 无相关({meta.get('desc', '')})", flush=True)
         self.busy = True
         self.t0 = time.time()
         try:
@@ -655,10 +544,13 @@ class Bridge:
             self.proc = None
             while not self.q.empty():
                 self.q.get_nowait()
-            # 执行后自动落档一条 episodic 记忆（成功/失败都记，可后续蒸馏）
-            if self.args.mem:
-                if mem_record(cleaned, rc == 0, elapsed):
-                    print("  [记忆] 已落档(episodic, author=voice-bridge)", flush=True)
+            # 执行后自动落档一条 L3 经历（座舱库 episodic；成功/失败都记）
+            if mem_on:
+                try:
+                    if await asyncio.to_thread(mem_record_task, cleaned, rc == 0, elapsed):
+                        print("  [记忆] 已落档(座舱·L3 经历, author=voice-bridge)", flush=True)
+                except Exception:
+                    pass
             print("[继续听...]", flush=True)
 
     async def layer2_judge(self, text):
@@ -730,8 +622,8 @@ class Bridge:
                     self.vp_prof["threshold"] = self.args.vp_thr
                 print(f"[声纹] 门已开 阈值={self.vp_prof['threshold']:.2f} "
                       f"(注册于 {self.vp_prof.get('enrolled_at')}; --no-vp 关闭)", flush=True)
-        # LMR 记忆服务：默认关闭；--mem 显式开启时才拉起
-        mem_online = mem_serve_ensure() if self.args.mem else False
+        # 座舱记忆（memory-source-policy）：默认 auto；个人库语义服务仅在记忆开启时拉起
+        mem_online = mem_serve_ensure() if self.args.mem != "off" else False
         # 本地 KWS 唤醒门（add-local-kws-wake）：唤醒词音频本地检测命中才推流上云
         wakes0 = _wake_list(self.args.wake)
         self.kws_active = False
@@ -779,12 +671,15 @@ class Bridge:
                 print(f"[KWS] 不可用（{self.kws_why}）→ 降级纯文本唤醒门", flush=True)
             if not self.args.stop_instant:
                 print("[刹车] 即时刹车已关闭(--no-stop-instant)，退回句末判定", flush=True)
-            if not self.args.mem:
-                print("[记忆] 已关闭（默认；--mem 开启 LMR 本地记忆）", flush=True)
-            elif mem_online:
-                print(f"[记忆] LMR 语义召回在线(端口{MEM_PORT})，命中自动注入，任务完自动落档", flush=True)
+            ex = get_executor(self.args.executor)
+            print(f"[执行器] {ex.name}（可插拔；能力: {', '.join(sorted(ex.capabilities)) or '基础'}）", flush=True)
+            if self.args.mem == "off":
+                print("[记忆] 已关闭（--mem off）", flush=True)
             else:
-                print(f"[记忆] LMR 服务拉起中，约8秒后语义召回就绪；期间用关键词兜底", flush=True)
+                ost = "在线" if mem_online else "后台拉起中(约8s)"
+                print(f"[记忆] 档位={self.args.mem}：座舱库 L1~L3 召回+落档；"
+                      f"个人库 L4 {'仅显式意图查询' if self.args.mem == 'auto' else '全查'}；"
+                      f"非主人零注入（个人库语义服务{ost}）", flush=True)
 
             stream = None
             pump_task = None
@@ -1035,9 +930,27 @@ def apply_settings(args, cfg):
     if getattr(args, "roi", None) is None:
         rv = str(cfg.get("roi", "on")).strip().lower()
         args.roi = "off" if rv in ("off", "false", "0", "no", "关") else "on"
+    # 座舱记忆档位（memory-source-policy）：auto|full|off，默认 auto；兼容旧 --mem 裸开关(True→auto)、False 视同未指定
+    m = getattr(args, "mem", None)
+    if m is True:
+        args.mem = "auto"
+    elif m in (None, False):
+        mv = str(cfg.get("mem", "auto")).strip().lower()
+        args.mem = "off" if mv in ("off", "false", "0", "no", "关") else (
+            "full" if mv in ("full", "all", "全") else "auto")
+    else:
+        args.mem = str(m).strip().lower()
+        if args.mem not in ("auto", "full", "off"):
+            args.mem = "auto"
+    # 执行器（decouple-executor-port）：手眼可插拔，默认 freefall
+    ex = getattr(args, "executor", None)
+    if ex is None:
+        ex = cfg.get("executor", "freefall")
+    args.executor = str(ex).strip().lower() or "freefall"
     return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
             "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
-            "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi}
+            "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi, "mem": args.mem,
+            "executor": args.executor}
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1053,7 +966,11 @@ def main():
     ap.add_argument("--vp", action=argparse.BooleanOptionalAction, default=True,
                     help="声纹门(默认开；未注册自动跳过；--no-vp 关闭)")
     ap.add_argument("--vp-thr", type=float, default=None, help="声纹阈值覆盖(默认用注册时校准值)")
-    ap.add_argument("--mem", action="store_true", help="开启 LMR 记忆(召回+落档)；默认关闭，稳定后再开放")
+    ap.add_argument("--mem", nargs="?", const="auto", choices=("auto", "full", "off"), default=None,
+                    help="座舱记忆档位(默认 bridge.toml 或 auto)：auto=座舱库L1~L3+个人库L4仅显式意图；"
+                         "full=个人库全查；off=关闭（旧 --mem 裸开关等价 auto）")
+    ap.add_argument("--executor", default=None,
+                    help="执行器/手眼适配(默认 bridge.toml 或 freefall)；后续可换 skydive 等")
     ap.add_argument("--stop-instant", action=argparse.BooleanOptionalAction, default=True,
                     help="即时刹车两层判定(默认开)；--no-stop-instant 退回纯句末判定")
     ap.add_argument("--stop-buffer", type=float, default=STOP_BUFFER_SEC,
@@ -1075,6 +992,8 @@ def main():
     args = ap.parse_args()
     cfg, cfg_path = load_bridge_config()
     eff = apply_settings(args, cfg)
+    if args.executor not in EXECUTORS:
+        print(f"错误: 未知执行器 '{args.executor}'（可用: {', '.join(executors_available())}）"); sys.exit(1)
     if not KEY:
         print("错误: TOKEN_PLAN_API_KEY 未设置"); sys.exit(1)
     log_path = None if args.no_log else setup_logging(args.log_dir)
@@ -1083,7 +1002,8 @@ def main():
         print(f"[配置] 来源={'bridge.toml' if cfg_path else '默认(无 bridge.toml)'} | "
               f"唤醒词={'/'.join(eff['wake']) or '关'}({eff['wake_src']}) "
               f"跟进={eff['followup_sec']:.0f}s 拼接={eff['wake_join_sec']:.0f}s "
-              f"vad_thr={eff['vad_thr']} kws={eff['kws']} roi={eff['roi']} 停止词={eff['stop_words']}个", flush=True)
+              f"vad_thr={eff['vad_thr']} kws={eff['kws']} roi={eff['roi']} mem={eff['mem']} "
+              f"executor={eff['executor']} 停止词={eff['stop_words']}个", flush=True)
     try:
         asyncio.run(Bridge(args).run())
         print("[退出] 会话正常结束")

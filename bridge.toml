@@ -30,3 +30,12 @@ kws_score = 1.0
 #   on  = 开启（默认；实测图像 token -66%，任务成功率不变，连续 2 轮未命中自动回退全屏）
 #   off = 关闭（每轮全屏 1280 长边）
 roi = "on"
+
+# 座舱记忆档位（memory-source-policy）：电脑专属管家的记忆口径
+#   auto = 默认：座舱库 L1~L3（偏好/场景/经历）召回+落档；个人库 L4 仅主人显式记忆意图才查
+#   full = 座舱库 + 个人库每次全查（个人库 741 条背景会随召回上云，谨慎）
+#   off  = 关闭记忆（零召回零落档）
+mem = "auto"
+
+# 执行器（手眼）适配器（decouple-executor-port）：默认 freefall；未来可换 skydive 等适配器
+executor = "freefall"
