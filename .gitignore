@@ -27,4 +27,4 @@ models/
 kws_*.wav
 kws_*.mp3
 
-kws*_result.txt
+*_result.txt
