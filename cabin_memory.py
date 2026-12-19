@@ -1,29 +1,33 @@
-"""座舱记忆模块（memory-source-policy，v0.7.0）——电脑专属管家的记忆口径。
+"""座舱记忆模块（memory-source-policy，v0.7.0；2026-12-20 座舱库自包含）——电脑专属管家的记忆口径。
 
-定位：语音桥是「电脑的座舱管家」，不是单句指令外设。记忆按用途分四层、按归属分两库：
+定位：语音桥是「电脑的座舱管家」，不是单句指令外设。记忆按归属分两库，按用途分层：
 
-  座舱库 Cabin（~/.letme-remember/data-cabin，本模块读写）——管家的记忆
-    L1 偏好画像   semantic   「记住，以后下载都放 D 盘」「叫我 super」等主人画像
-    L2 场景技能   procedural 「工作模式 = 开 IDE + 文档」「这台机器计算器叫 calc.exe」
-    L3 经历       episodic   voice-bridge 自动落档的任务记录（成功/失败）
-  个人库 Personal（~/.letme-remember/data）——人的记忆（工作/项目/复盘，原 LMR 主库）
-    L4 背景知识              默认不注入；仅主人显式有记忆意图（「我之前…」「记得…」）或 --mem full 查
+  座舱库 Cabin（~/.letme-remember/data-cabin，本模块唯一读写库）—— 管家的记忆，本机独立维护
+    管家层（author 不以 import: 开头）
+      L1 偏好画像   semantic   「记住，以后下载都放 D 盘」「叫我 super」等主人画像（author=user-direct）
+      L2 场景技能   procedural 「工作模式 = 开 IDE + 文档」「这台机器计算器叫 calc.exe」
+      L3 经历       episodic   voice-bridge 自动落档的任务记录（成功/失败）
+    背景底库（author 以 import: 开头）
+      L4 背景知识   2026-12-20 从个人库原样复制的一份（741 条种子，不蒸馏）；默认不注入，
+                    仅主人显式记忆意图（「我之前…」「记得…」）或 --mem full 才召回
+  个人库 Personal（~/.letme-remember/data）—— 人的记忆（工作/项目/复盘）
+    语音桥不再读取（两库分开维护、不互通）；要更新座舱背景底库就再跑一次 seed_cabin.py 或手工导入
 
-  L1~L3 是「管家对这台电脑和你的了解」，随座舱走；L4 是「你对世界的记录」，属于你本人。
-  两库不自动同步；意图转换（座舱稳定偏好晋升为个人 semantic）留作后续显式通道。
+两层同库存储（同一 LMR 索引），召回时按 author 前缀分拣：
+  「打开记事本」这类日常指令只过滤出管家层，不被 700+ 条背景知识里的关键词噪声挤占预算。
 
 上云前控制（进 planner prompt 的只是召回的几行片段，不是全库）：
   - 身份：guest（声纹判非主人）→ 零注入
   - 档位：--mem auto（默认）| full | off
-  - 意图：auto 档个人库只认 MEM_INTENT_RE 显式提及（防止 741 条背景库被随机关联上云）
-  - 预算：总 ≤ MEM_BUDGET(1024B)；座舱 ≤ CABIN_BUDGET(700B)，个人 ≤ PERSONAL_BUDGET(300B)
+  - 意图：auto 档背景底库只认 MEM_INTENT_RE 显式提及（防止 741 条背景库被随机关联上云）
+  - 预算：总 ≤ MEM_BUDGET(1024B)；管家层 ≤ CABIN_BUDGET(700B)，背景底库 ≤ BG_BUDGET(300B)
   - 来源标签：每行带 [记忆·偏好]/[记忆·场景]/[记忆·经历]/[记忆·个人背景]，模型知道权威度
   - 失败静默降级：任何 LMR 调用异常都不卡主流程
 """
+import functools
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import time
@@ -31,21 +35,20 @@ import time
 MEM_PY = "C:/letme-remember/mem.py"
 CABIN_DATA = os.environ.get("FREEFALL_CABIN_DATA") or os.path.join(
     os.path.expanduser("~"), ".letme-remember", "data-cabin")
-PERSONAL_DATA = os.environ.get("FREEFALL_PERSONAL_DATA") or os.path.join(
-    os.path.expanduser("~"), ".letme-remember", "data")
-MEM_SERVE_PY = "C:\\Users\\super\\.workbuddy\\binaries\\python\\envs\\default\\Scripts\\python.exe"
-MEM_SERVE_LOG = os.path.expanduser("~/.workbuddy/hooks/lmr_serve.log")
-MEM_PORT = 7867
 
 MEM_BUDGET = 1024       # 注入记忆总字节硬上限（上云预算）
-CABIN_BUDGET = 700      # 座舱库（L1~L3）预算
-PERSONAL_BUDGET = 300   # 个人库（L4）预算，仅显式意图/full 档
+CABIN_BUDGET = 700      # 管家层（L1~L3）预算
+BG_BUDGET = 300         # 背景底库（L4）预算，仅显式意图 / full 档
 CABIN_TIMEOUT = 8.0
+CABIN_PULL = 120        # LMR 召回拉取条数（库里 700+ 条，多取再按层分拣）
+CABIN_LIMIT = 12        # 管家层每轮最多取几条
+BG_LIMIT = 3            # 背景底库每轮最多取几条
 
 MEM_MODES = ("auto", "full", "off")
 TYPE_TAGS = {"semantic": "偏好", "procedural": "场景", "episodic": "经历"}
-PERSONAL_TAG = "个人背景"
-# 个人库（L4）触发意图：主人明确在问「你记不记得 / 我以前写过」才查
+BG_TAG = "个人背景"             # 背景底库（L4）标签
+BG_AUTHOR_PREFIX = "import:"    # 背景底库条目 author 前缀（从个人库复制来的底库）
+# 背景底库（L4）触发意图：主人明确在问「你记不记得 / 我以前写过」才查
 MEM_INTENT_RE = re.compile(
     r"(之前|上次|以前|记得|还记得|我跟你说过|我说过|我写过|关于我|"
     r"我的(?:偏好|习惯|资料|复盘|记忆|记录))")
@@ -86,125 +89,81 @@ def ensure_cabin():
         return False
 
 
-# ---------- 座舱库（L1~L3）：本地关键词召回，毫秒级，不占常驻内存 ----------
+# ---------- 分层依据：读条目文件头 author ----------
 
-def cabin_recall(query, budget=CABIN_BUDGET, limit=12):
-    """座舱库按 query 召回 top-N → (lines, meta)。lines 已带 [记忆·类型] 标签并按预算截断。"""
-    lines, meta = [], {"n": 0}
-    if not query or not ensure_cabin():
-        return lines, meta
+@functools.lru_cache(maxsize=2048)
+def _entry_author(path):
+    """读条目 frontmatter 的 author 值（只读文件头 4KB）；失败返回空串。"""
     try:
-        r = _run_lmr(["recall", query, "--data-dir", CABIN_DATA, "--limit", str(limit)])
+        with open(path, "rb") as f:
+            head = f.read(4096).decode("utf-8", "ignore")
+    except OSError:
+        return ""
+    m = re.search(r"(?m)^author:[ \t]*(.*?)[ \t]*$", head)
+    return (m.group(1) or "").strip() if m else ""
+
+
+def is_background(path):
+    """背景底库条目（L4，从个人库复制的底库）= author 以 import: 开头；否则是管家层（L1~L3）。"""
+    return _entry_author(path).startswith(BG_AUTHOR_PREFIX)
+
+
+# ---------- 召回：一次 LMR 关键词召回 → 按层分拣 → 按预算打包 ----------
+
+def _recall_buckets(query, pull=CABIN_PULL):
+    """一次关键词召回，按层分拣成 {'cabin': [...], 'background': [...]}。
+    元素 (abstract, type)，保持 LMR 相关度排序；任何异常返回空桶。"""
+    buckets = {"cabin": [], "background": []}
+    if not query or not ensure_cabin():
+        return buckets
+    try:
+        r = _run_lmr(["recall", query, "--data-dir", CABIN_DATA, "--limit", str(pull)])
         data = json.loads((r.stdout or "[]").strip() or "[]")
     except Exception:
-        return [], {"n": 0}
+        return buckets
     if isinstance(data, dict):
         data = data.get("results") or []
-    items = []
     for it in data:
-        t = it.get("type", "")
-        if t not in TYPE_TAGS:
-            continue
         ab = (it.get("abstract") or "").strip()
         if not ab:
             continue
-        score = float(it.get("fused") or it.get("score") or 0.0)
-        items.append((score, t, ab))
-    items.sort(key=lambda x: -x[0])
-    used = 0
-    for _s, t, ab in items:
-        ln = f"- [记忆·{TYPE_TAGS[t]}] {ab}"
+        t = it.get("type", "")
+        if is_background(it.get("path") or ""):
+            buckets["background"].append((ab, t))
+        elif t in TYPE_TAGS:
+            buckets["cabin"].append((ab, t))
+    return buckets
+
+
+def _pack(items, tag_of, budget, limit=None):
+    """候选按序打包成带标签行，字节预算封顶。"""
+    lines, used = [], 0
+    for ab, t in (items[:limit] if limit else items):
+        ln = f"- [记忆·{tag_of(t)}] {ab}"
         b = len(ln.encode("utf-8")) + 1
         if used + b > budget:
             break
         lines.append(ln)
         used += b
-    meta["n"] = len(lines)
-    return lines, meta
+    return lines
 
 
-# ---------- 个人库（L4）：常驻语义服务 7867 + 关键词兜底，仅显式意图 / full ----------
-
-def _mem_port_up():
-    s = socket.socket()
-    s.settimeout(0.5)
-    try:
-        s.connect(("127.0.0.1", MEM_PORT))
-        return True
-    except OSError:
-        return False
-    finally:
-        s.close()
-
-
-def mem_serve_ensure():
-    """LMR 常驻召回服务不在线就后台拉起（向量模型加载约 8s，加载完自动可用）。"""
-    if _mem_port_up() or not os.path.isfile(MEM_PY):
-        return _mem_port_up()
-    try:
-        logf = open(MEM_SERVE_LOG, "a", encoding="utf-8")
-        subprocess.Popen([MEM_SERVE_PY, MEM_PY, "serve", "--data-dir", PERSONAL_DATA],
-                         stdout=logf, stderr=logf,
-                         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
-    except Exception:
-        pass
-    return False
-
-
-def personal_recall(query, budget=PERSONAL_BUDGET, limit=2):
-    """个人库 L4 召回 → (lines, meta)。优先 7867 语义服务，失败降级 mem.py inject 关键词。"""
-    lines, used = [], 0
-    def _take(ab):
-        nonlocal used
-        ab = (ab or "").strip()
-        if not ab:
-            return False
-        ln = f"- [记忆·{PERSONAL_TAG}] {ab}"
-        b = len(ln.encode("utf-8")) + 1
-        if used + b > budget:
-            return False
-        lines.append(_truncate_utf8(ln, budget - used))
-        used += b
-        return True
-    # 1) 常驻语义服务（只读个人库）
-    if os.path.isfile(MEM_PY) and _mem_port_up():
-        s = socket.socket()
-        s.settimeout(1.5)
-        try:
-            s.connect(("127.0.0.1", MEM_PORT))
-            s.sendall((json.dumps({"op": "recall", "query": query, "limit": limit}) + "\n").encode("utf-8"))
-            raw = b""
-            deadline = time.monotonic() + 3.0
-            while b"\n" not in raw and time.monotonic() < deadline:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                raw += chunk
-            resp = json.loads(raw.decode("utf-8", "ignore"))
-            if resp.get("ok"):
-                for it in sorted(resp.get("results", []),
-                                 key=lambda x: float(x.get("boost") or x.get("score") or 1.0),
-                                 reverse=True):
-                    _take(it.get("abstract"))
-                return lines, {"n": len(lines), "src": "语义"}
-        except Exception:
-            pass
-        finally:
-            s.close()
-    # 2) 关键词兜底（零模型）
-    if os.path.isfile(MEM_PY):
-        try:
-            env = dict(os.environ)
-            env["LMR_DISABLE_EMBEDDING"] = "1"
-            r = subprocess.run(
-                [sys.executable, MEM_PY, "inject", "--data-dir", PERSONAL_DATA,
-                 "--query", query, "--limit", str(limit)],
-                capture_output=True, text=True, encoding="utf-8", env=env, timeout=2.0)
-            for ln in (r.stdout or "").splitlines():
-                _take(ln.lstrip("- ").strip())
-        except Exception:
-            pass
-    return lines, {"n": len(lines), "src": "关键词"}
+def cabin_recall(query, budget=None, limit=None, scope="cabin"):
+    """座舱库召回 → (lines, meta)。
+    scope='cabin'（默认）：管家层 L1~L3（author 非 import:），预算 CABIN_BUDGET、默认最多 12 条；
+    scope='background'：背景底库 L4（author 以 import: 开头，个人库复制件），
+    预算 BG_BUDGET、默认最多 3 条，行标签 [记忆·个人背景]。"""
+    cabin = scope == "cabin"
+    if budget is None:
+        budget = CABIN_BUDGET if cabin else BG_BUDGET
+    if limit is None:
+        limit = CABIN_LIMIT if cabin else BG_LIMIT
+    buckets = _recall_buckets(query)
+    if cabin:
+        lines = _pack(buckets["cabin"], lambda t: TYPE_TAGS[t], budget, limit)
+    else:
+        lines = _pack(buckets["background"], lambda t: BG_TAG, budget, limit)
+    return lines, {"n": len(lines)}
 
 
 # ---------- 上云前总入口：档位 × 身份 × 意图 × 预算 ----------
@@ -212,7 +171,7 @@ def personal_recall(query, budget=PERSONAL_BUDGET, limit=2):
 def build_memory(task, mem_mode="auto", identity="owner"):
     """构建本次任务的记忆注入文本（不含 [相关记忆] 标题，调用方拼 [本次任务]）。
     返回 (body_lines_text, meta)；任何异常返回空串（绝不卡主流程）。"""
-    meta = {"mode": mem_mode, "identity": identity, "cabin": 0, "personal": 0,
+    meta = {"mode": mem_mode, "identity": identity, "cabin": 0, "bg": 0,
             "count": 0, "desc": ""}
     try:
         if mem_mode in (None, "", "off", False) or mem_mode not in MEM_MODES:
@@ -221,19 +180,21 @@ def build_memory(task, mem_mode="auto", identity="owner"):
         if identity != "owner":
             meta["desc"] = "非主人·零注入"
             return "", meta
-        lines, _cm = cabin_recall(task)
+        buckets = _recall_buckets(task)
+        lines = _pack(buckets["cabin"], lambda t: TYPE_TAGS[t], CABIN_BUDGET, CABIN_LIMIT)
         meta["cabin"] = len(lines)
-        want_personal = mem_mode == "full" or (
+        want_bg = mem_mode == "full" or (
             mem_mode == "auto" and bool(MEM_INTENT_RE.search(task or "")))
-        if want_personal:
+        if want_bg:
             used = sum(len(l.encode("utf-8")) + 1 for l in lines)
             remain = MEM_BUDGET - used
             if remain > 80:
-                plines, _pm = personal_recall(task, budget=min(PERSONAL_BUDGET, remain - 20))
-                lines.extend(plines)
-                meta["personal"] = len(plines)
+                blines = _pack(buckets["background"], lambda t: BG_TAG,
+                               min(BG_BUDGET, remain - 20), BG_LIMIT)
+                lines.extend(blines)
+                meta["bg"] = len(blines)
         meta["count"] = len(lines)
-        meta["desc"] = f"座舱{meta['cabin']}" + (f"+个人{meta['personal']}" if want_personal else "")
+        meta["desc"] = f"座舱{meta['cabin']}" + (f"+背景{meta['bg']}" if want_bg else "")
         body = "\n".join(lines)
         body = _truncate_utf8(body, MEM_BUDGET - 2)
         if not body:

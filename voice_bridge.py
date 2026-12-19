@@ -14,7 +14,7 @@ direct voice control bridge — 对着麦克风说话，直接驱动 freefall �
   - `--no-stop-instant` 退回纯句末判定
   - 本地 KWS 唤醒门（add-local-kws-wake）：唤醒词在本地音频层检测（sherpa-onnx），
       未命中音频不出本地（--kws off 退回纯文本唤醒门；模型缺失自动降级）
-  - 座舱记忆（memory-source-policy）：双库（座舱库 L1~L3 / 个人库 L4），
+  - 座舱记忆（memory-source-policy）：座舱库自包含（管家层 L1~L3 + 背景底库 L4，本机独立维护不读个人库），
       声纹身份过滤 + 意图/预算控上云；--mem auto|full|off（默认 auto）
   - 执行器钩子（decouple-executor-port）：手眼经 executors.py 契约插拔（默认 freefall）
 
@@ -33,7 +33,7 @@ import websockets
 import sounddevice as sd
 from vp_gate import load_profile, check as vp_check  # 声纹门（resemblyzer 懒加载，不拖启动）
 from cabin_memory import (build_memory as mem_build, record_task as mem_record_task,
-                          try_remember as mem_try_remember, mem_serve_ensure)
+                          try_remember as mem_try_remember)
 from executors import EXECUTORS, get_executor, available as executors_available
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -204,7 +204,7 @@ VAD_PREROLL = 0.3        # 触发前预推这么久的历史音频（防吞句�
 # ---- 本地 KWS 唤醒门（sherpa-onnx KeywordSpotter）：命中后冲刷预滚，含唤醒词本身一起上云 ----
 KWS_PREROLL_SEC = 2.0    # 未命中时本地保留的预滚时长（覆盖唤醒词 + 可能的语气词前缀）
 
-# ---- LMR 记忆接入已迁入 cabin_memory.py（双库：座舱库 L1~L3 / 个人库 L4）----
+# ---- LMR 记忆接入已迁入 cabin_memory.py（座舱库自包含：管家层 L1~L3 + 背景底库 L4）----
 
 # ---- 测试过程日志留存（openspec: run-logging）：每次会话 tee 双写落盘，事后可调试回放 ----
 LOG_KEEP = 100  # 保留最近 100 个会话日志，旧的自动清理
@@ -513,7 +513,7 @@ class Bridge:
                     print(f"  [记忆] 记住失败：{content}（写入座舱库被拒）", flush=True)
                 print("[继续听...]", flush=True)
                 return
-        # 执行前召回：座舱库 L1~L3 + 个人库 L4（仅主人/显式意图/full），上云前控预算，失败静默
+        # 执行前召回：座舱库 管家层 L1~L3 + 背景底库 L4（仅主人/显式意图/full），上云前控预算，失败静默
         task_text = cleaned
         if mem_on:
             try:
@@ -622,8 +622,7 @@ class Bridge:
                     self.vp_prof["threshold"] = self.args.vp_thr
                 print(f"[声纹] 门已开 阈值={self.vp_prof['threshold']:.2f} "
                       f"(注册于 {self.vp_prof.get('enrolled_at')}; --no-vp 关闭)", flush=True)
-        # 座舱记忆（memory-source-policy）：默认 auto；个人库语义服务仅在记忆开启时拉起
-        mem_online = mem_serve_ensure() if self.args.mem != "off" else False
+        # 座舱记忆（memory-source-policy）：默认 auto；座舱库自包含（管家 L1~L3 + 背景底库 L4），只读本机座舱库
         # 本地 KWS 唤醒门（add-local-kws-wake）：唤醒词音频本地检测命中才推流上云
         wakes0 = _wake_list(self.args.wake)
         self.kws_active = False
@@ -676,10 +675,9 @@ class Bridge:
             if self.args.mem == "off":
                 print("[记忆] 已关闭（--mem off）", flush=True)
             else:
-                ost = "在线" if mem_online else "后台拉起中(约8s)"
-                print(f"[记忆] 档位={self.args.mem}：座舱库 L1~L3 召回+落档；"
-                      f"个人库 L4 {'仅显式意图查询' if self.args.mem == 'auto' else '全查'}；"
-                      f"非主人零注入（个人库语义服务{ost}）", flush=True)
+                print(f"[记忆] 档位={self.args.mem}：座舱库 管家 L1~L3 召回+落档 / 背景底库 L4 "
+                      f"{'仅显式意图查询' if self.args.mem == 'auto' else '全查'}；"
+                      f"非主人零注入（本机独立维护，不读个人库）", flush=True)
 
             stream = None
             pump_task = None
@@ -967,8 +965,8 @@ def main():
                     help="声纹门(默认开；未注册自动跳过；--no-vp 关闭)")
     ap.add_argument("--vp-thr", type=float, default=None, help="声纹阈值覆盖(默认用注册时校准值)")
     ap.add_argument("--mem", nargs="?", const="auto", choices=("auto", "full", "off"), default=None,
-                    help="座舱记忆档位(默认 bridge.toml 或 auto)：auto=座舱库L1~L3+个人库L4仅显式意图；"
-                         "full=个人库全查；off=关闭（旧 --mem 裸开关等价 auto）")
+                    help="座舱记忆档位(默认 bridge.toml 或 auto)：auto=座舱库管家层L1~L3+背景底库L4仅显式意图；"
+                         "full=背景底库也全查；off=关闭（旧 --mem 裸开关等价 auto）")
     ap.add_argument("--executor", default=None,
                     help="执行器/手眼适配(默认 bridge.toml 或 freefall)；后续可换 skydive 等")
     ap.add_argument("--stop-instant", action=argparse.BooleanOptionalAction, default=True,

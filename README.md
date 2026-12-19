@@ -15,7 +15,7 @@
        ──► 车机式闸门（唤醒词 + 跟进窗口 + 停止词 + 执行中过滤，纯文本规则零 token）
        ──► freefall（planner=qwen3.8-flash 视觉+toolcall，decider=local 规则零 token）
             └─ 截图固定 1280 长边档 + 变化门控（屏幕没变不截）+ ROI 裁剪（inspect 过哪块下轮只送哪块 + 320 缩略图）
-       ──► 座舱管家记忆（默认 auto）：双库四层（座舱库 L1~L3 / 个人库 L4）+ 声纹身份过滤 + 预算控制
+       ──► 座舱管家记忆（默认 auto）：座舱库自包含（管家 L1~L3 + 背景底库 L4，本机维护）+ 声纹身份过滤 + 预算控制
 ```
 
 设计原则：**能在本地规则解决的绝不进模型**——闸门、安全确认（decider=local）、
@@ -121,7 +121,7 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 - [ ] `add-local-kws-wake` — 本地关键词唤醒，唤醒词音频不出本地
 - [ ] `add-roi-crop-vision` — inspect ROI 裁剪省 vision token
 - [x] `add-test-run-logs` — 测试过程日志留存：每次会话自动落盘完整决策链 ✅ v0.2.0
-- [x] 座舱管家记忆（v0.7.0，memory-source-policy）：双库四层（座舱库 L1~L3 / 个人库 L4）+ 声纹身份过滤 + 预算/标签/意图控制，`--mem auto`（默认）
+- [x] 座舱管家记忆（v0.7.0，memory-source-policy）：座舱库自包含（管家层 L1~L3 + 背景底库 L4：个人库 741 条不蒸馏副本已迁入，两库分开维护不互通）+ 声纹身份过滤 + 预算/标签/意图控制，`--mem auto`（默认）
 - [x] 执行器插拔契约（v0.8.0，decouple-executor-port）：`executors.py` 钩子，默认 freefall，可换未来升级版
 
 ## License

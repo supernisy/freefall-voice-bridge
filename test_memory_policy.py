@@ -2,6 +2,7 @@
 import argparse
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -76,27 +77,70 @@ chk(any("[记忆·经历]" in l and "记事本" in l for l in lines), f"召回�
 chk(all(("[记忆·" in l) for l in lines), "每行均带来源标签")
 chk(sum(len(l.encode("utf-8")) + 1 for l in lines) <= 700, "座舱预算 ≤700B")
 
-# ---------- 5. build_memory：档位 × 身份 × 意图 × 预算 ----------
-fake_personal = ["- [记忆·个人背景] 复盘：A2UI 项目做过视觉校验"]
-real_personal = cm.personal_recall
-cm.personal_recall = lambda q, budget=300, limit=2: (fake_personal, {"n": 1, "src": "mock"})
+# ---------- 5. 背景底库（L4）：座舱库里按 author 前缀分层，默认不注入 ----------
+# 模拟 seed_cabin.py 从个人库复制过来的背景条目（author=import:*，provenance 三段）
+BG_MD = """---
+name: bg-a2ui
+abstract: 背景：A2UI 项目做过视觉校验复盘
+type: semantic
+created: 2026-11-12T19:20:43+08:00
+updated: 2026-11-12T19:20:43+08:00
+valid_from: 2026-10-29
+invalid_at: 
+superseded_by: 
+boost: 1.0
+author: import:personal-copy
+host: workbuddy
+links: 
+provenance: workbuddy-project-memory|2026-10-29|import-legacy-batch-01
+---
 
+## 结论
+
+A2UI 项目做过视觉校验复盘
+
+## 理由
+
+测试背景底库条目
+"""
+bg_path = os.path.join(cm.CABIN_DATA, "store", "semantic--bg-a2ui.md")
+with open(bg_path, "w", encoding="utf-8", newline="\n") as f:
+    f.write(BG_MD)
+rr = subprocess.run([sys.executable, cm.MEM_PY, "rebuild", "--data-dir", cm.CABIN_DATA],
+                    capture_output=True, text=True, encoding="utf-8", timeout=120)
+chk(rr.returncode == 0, "背景底库条目落盘 + rebuild 索引")
+lines_bg, _ = cm.cabin_recall("A2UI 视觉校验 复盘", scope="background")
+chk(any("[记忆·个人背景]" in l and "A2UI" in l for l in lines_bg), f"背景层召回带 [记忆·个人背景] → {lines_bg}")
+lines_c, _ = cm.cabin_recall("下载 放哪 深色 记事本")
+chk(all("个人背景" not in l for l in lines_c), "管家层召回不含背景底库条目")
+chk(any("[记忆·偏好]" in l for l in lines_c), "管家层召回仍拿得到偏好")
+chk(cm.is_background(os.path.join(cm.CABIN_DATA, "store", "semantic--bg-a2ui.md")), "is_background 判定背景条目")
+pref_files = [f for f in os.listdir(os.path.join(cm.CABIN_DATA, "store")) if f.startswith("semantic--pref-")]
+chk(bool(pref_files) and not cm.is_background(os.path.join(cm.CABIN_DATA, "store", pref_files[0])),
+    "口述偏好判为管家层")
+
+# ---------- 6. build_memory：档位 × 身份 × 意图 × 预算 ----------
 body, m = cm.build_memory("打开记事本", "auto", "owner")
-chk(bool(body) and "个人背景" not in body and m["personal"] == 0, "auto+普通指令：只座舱不碰个人库")
-body2, m2 = cm.build_memory("你还记得我之前写的复盘吗", "auto", "owner")
-chk("个人背景" in body2 and m2["personal"] == 1, "auto+显式意图：追加个人库 L4")
-body3, m3 = cm.build_memory("打开记事本", "full", "owner")
-chk("个人背景" in body3, "full：个人库全查")
+chk(bool(body) and "个人背景" not in body and m["bg"] == 0, "auto+普通指令：只召回管家层，不碰背景底库")
+body2, m2 = cm.build_memory("你还记得我之前写的 A2UI 复盘吗", "auto", "owner")
+chk("个人背景" in body2 and "A2UI" in body2 and m2["bg"] >= 1, f"auto+显式意图：追加背景底库 L4 → {body2}")
+body3, m3 = cm.build_memory("A2UI 复盘", "full", "owner")
+chk("A2UI" in body3 and "[记忆·个人背景]" in body3, "full：背景底库也查")
 body4, m4 = cm.build_memory("打开记事本", "auto", "guest")
 chk(body4 == "" and m4["desc"] == "非主人·零注入", "guest → 零注入")
 body5, m5 = cm.build_memory("打开记事本", "off", "owner")
 chk(body5 == "" and m5["desc"] == "已关闭", "off → 零注入")
 chk(len(body2.encode("utf-8")) <= cm.MEM_BUDGET, f"总注入 ≤{cm.MEM_BUDGET}B（实际 {len(body2.encode('utf-8'))}B）")
-# 预算封顶：个人库单条超长时截断且整体不超 1024
-cm.personal_recall = lambda q, budget=300, limit=2: (["- [记忆·个人背景] " + "超长内容" * 200], {"n": 1})
+# 预算封顶：背景条目超长时不越 1024B 总预算
+real_buckets = cm._recall_buckets
+cm._recall_buckets = lambda q, pull=120: {"cabin": [], "background": [("超长内容" * 200, "semantic")]}
 body6, _ = cm.build_memory("之前我说过什么", "full", "owner")
-chk(len(body6.encode("utf-8")) <= cm.MEM_BUDGET, "超大个人条截断后总预算仍 ≤1024B")
-cm.personal_recall = real_personal
+chk(len(body6.encode("utf-8")) <= cm.MEM_BUDGET, "超长背景条不越总预算 ≤1024B")
+cm._recall_buckets = real_buckets
+
+# ---------- 7. 不互通：语音桥记忆模块不再有个人库直读（只读座舱库） ----------
+chk(not hasattr(cm, "personal_recall") and not hasattr(cm, "mem_serve_ensure"),
+    "个人库直读函数已移除（两库分开维护、不互通）")
 
 # ---------- 6. 旧个人库零写入：主库条数不因上述操作增加 ----------
 shutil.rmtree(TMP, ignore_errors=True)
