@@ -9,16 +9,17 @@
 - **停止词即时刹车两层判定**（`add-immediate-stop-brake`）：层 1 正则快路——执行中 delta 流检出句首「停/停止/stop」进入 400ms 缓冲，静默即刹（<1s，对照旧 1-3s）；层 2 语义慢路——含停字的歧义句由 qwen3.8-flash 结构化判定 {STOP|CONTINUE}，超时回退精确匹配；`--no-stop-instant` 保底；刹车统计汇总行
 - **会话日志留存**（`add-test-run-logs`）：每次会话 tee 双写落盘 `logs/run-<时间戳>.log`，完整决策链（闸门判定/ASR 原文/执行轮次/刹车/层 2 判定）事后可回放；保留最近 100 个自动清理；`--no-log`/`--log-dir` 可调
 - **本地声纹门**（`add-voiceprint-gate`，v0.3.0）：任务执行前用说话期间旁路累积的整段音频做说话人判定（resemblyzer d-vector，纯本地 CPU），非主人指令丢弃；`vp_gate.py enroll` 交互注册（5 句主人 + `--non-owner` 非本人样本自动校准阈值）；`--no-vp`/`--vp-thr` 可调；未注册/太短/异常自动放行不锁死主人；离线双音色验证分离度 0.32（主人 0.916 vs 旁人 max 0.595）
-- 测试基建：`--fake-busy` 假任务占位、`--wav`/`--wav2` 分段接力喂入（离线复现"执行中说话"）、`run_test.py`/`regress_wav.py` 回归脚本、TTS 合成测试语料、`test_voiceprint_offline.py` 声纹分离度验证
+- **多唤醒词 + bridge.toml 配置化**（`multi-wake-config`，v0.4.0）：唤醒词改词表（`--wake "电脑,小助手"` 或 `bridge.toml` 的 `wake` 列表，最长词优先），任一词句首命中即唤醒、挂起拼接对全词表生效；`bridge.toml` 持久化 wake/followup_sec/wake_join_sec/stop_words/vad_thr；优先级 命令行 > 文件 > 默认，坏 toml 容错不阻断启动；`BRIDGE_TRACE=1` 事件 trace 开关
+- 测试基建：`--fake-busy` 假任务占位、`--wav`/`--wav2` 分段接力喂入（离线复现"执行中说话"）、`run_test.py`/`regress_wav.py` 回归脚本、TTS 合成测试语料、`test_voiceprint_offline.py` 声纹分离度验证、`test_config_wake.py` 配置/词表单测 32 项
 
 ### Fixed
+- 流式 delta 延迟抖动抢跑：ASR 分片空档大于静默阈值时半句被提前触发，且续传 delta（累积前缀）因 fired 卡死被整句吞掉——静默触发后收到去标点前缀续传即撤销 fired 等整句到齐；wav 回放静默阈值 1.2→2.2s（ASR 分片实测 1.6-1.8s 空档，mic 模式仍 1.2s 且有 VAD 门控）
 - fire() 内联 await 堵死 recv 循环：任务执行期间转写事件全部迟到，停止词判定被拖到任务结束后（改后台任务化，delta 执行期间持续流入）
 - gate() 单字「停」被"太短"守卫吞掉：停止词匹配提前到守卫之前，即时刹车快路可触达
 - 收尾挂死：服务端持续发非转写事件时 recv 永不超时，退出判定移入主循环体
 - wav 模式句边界丢失：speech_started/stopped 边界事件全模式启用；completed 后新 delta 视为新句
 
 ### Planned（已立项提案，进度见 STATUS.md）
-- `multi-wake-config`：多唤醒词 + bridge.toml 配置化
 - `add-local-kws-wake`：本地关键词唤醒，唤醒词音频不出本地
 - `add-roi-crop-vision`：inspect ROI 裁剪省 vision token
 - `memory-source-policy`（挂起，等决策）：记忆来源区分与 memory-bridge 开放口径

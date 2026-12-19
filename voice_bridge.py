@@ -50,6 +50,7 @@ INSTANT_STOP_WORDS = ("停止", "stop", "停")   # 长词在前（startswith 匹
 STOP_BUFFER_SEC = 0.4    # 层1 缓冲：检出后这么久无新内容才真刹（Cerence 犹豫检测思路，
                          # 防「停下那个窗口」这种停顿刚好停在停字上的句子被抢刹）
 WAKE_PREFIX_FILLERS = ("嘿", "喂", "你好", "哈喽", "hi", "hey")  # 唤醒词前的语气词
+DEFAULT_WAKE = ("电脑",)   # 无 bridge.toml 且未传 --wake 时的内置唤醒词
 
 def _has_stop_trigger(norm):
     """层2 触发条件：句子含「停」字或 stop（非精确停止词才值得花一次语义判定）。"""
@@ -85,20 +86,47 @@ def sem_stop_judge(text):
     ans = (data["choices"][0]["message"]["content"] or "").strip().upper()
     return "STOP" in ans
 
+def _squash_punct(s):
+    """去掉空白与标点，供续传前缀比对（「小助手，打开」vs「小助手打开」）。"""
+    return re.sub(r"[\s，,。.！!？?：:、~～]", "", s or "")
+
 def _norm_for_wake(text):
     """去首尾空白和标点，供唤醒/停止匹配。"""
     return text.strip().strip(" ，,。.！!？?：:、~～").lower()
 
+def _wake_list(wake):
+    """统一唤醒词入参 → 词表（去空、去重、按长度降序便于最长词优先匹配）。
+    接受 str（单个或逗号分隔）或 list/tuple；None/空 → [] 表示关闭唤醒门。"""
+    if wake is None:
+        return []
+    if isinstance(wake, str):
+        ws = [w.strip() for w in wake.replace("，", ",").split(",") if w.strip()]
+    else:
+        ws = [str(w).strip() for w in wake if str(w).strip()]
+    return sorted({w.lower() for w in ws}, key=lambda w: (-len(w), w))
+
+def parse_wake_arg(s):
+    """--wake 值解析：'' → 关闭；'电脑' → ['电脑']；'电脑,小助手' → 两词。"""
+    return _wake_list(s) if s else []
+
+def _parse_words(s):
+    """逗号分隔词表（停止词等）：'停,停止,stop' → set（小写）。"""
+    if isinstance(s, str):
+        return {w.strip().lower() for w in s.replace("，", ",").split(",") if w.strip()}
+    return {str(w).strip().lower() for w in (s or []) if str(w).strip()}
+
 def gate(text, busy, last_end, wake, now=None):
     """决定一句话怎么处理。返回 (action, cleaned_text, reason)
     action: task=执行 / stop=刹车 / ignore=丢弃
+    wake: 词表（list）或兼容旧的单个 str；空 = 关闭唤醒门
     """
+    wakes = _wake_list(wake)
     text = text.strip()
     now = now if now is not None else time.time()
     # 停止词：精确匹配（可带唤醒词前缀），防止长句里带"停"字误触发。
     # 必须在"太短"守卫之前——即时刹车快路 fire 出来的整句就是单字「停」，不能被吞。
     norm = _norm_for_wake(text)
-    bare = strip_wake(strip_wake_prefix(norm, wake), wake) if wake else norm
+    bare = strip_wake(strip_wake_prefix(norm, wakes), wakes) if wakes else norm
     if bare in STOP_WORDS:
         return ("stop", bare, "停止词")
     comp = re.sub(r"(.)\1+", r"\1", bare)  # 压缩连续重复字：「停停停」→「停」
@@ -108,14 +136,15 @@ def gate(text, busy, last_end, wake, now=None):
         return ("ignore", "", "太短")
     if busy:
         return ("ignore", "", "任务执行中")
-    if wake:
-        # 唤醒门：唤醒词必须在句首（允许前面带"嘿/喂"等语气词；"小电脑帮我"里的"电脑"不算）
-        wake_norm = strip_wake_prefix(norm, wake)
-        if wake_norm.startswith(wake) and len(wake_norm) > len(wake):
-            return ("task", strip_wake(bare, wake), "唤醒")
+    if wakes:
+        # 唤醒门：任一词在句首即唤醒（允许前面带"嘿/喂"等语气词；"小电脑帮我"里的"电脑"不算）
+        wake_norm = strip_wake_prefix(norm, wakes)
+        hit = next((w for w in wakes if wake_norm.startswith(w) and len(wake_norm) > len(w)), None)
+        if hit:
+            return ("task", strip_wake(bare, wakes), "唤醒:" + hit)
         if now - last_end <= FOLLOWUP_SEC:
             return ("task", text, f"跟进窗口({FOLLOWUP_SEC}s内)")
-        return ("ignore", "", "未唤醒(需喊「%s」或%d秒内跟进)" % (wake, FOLLOWUP_SEC))
+        return ("ignore", "", "未唤醒(需喊「%s」或%d秒内跟进)" % ("/".join(wakes), FOLLOWUP_SEC))
     return ("task", text, "唤醒门已关闭")
 
 def strip_wake_prefix(text, wake):
@@ -127,10 +156,12 @@ def strip_wake_prefix(text, wake):
     return text
 
 def strip_wake(text, wake):
-    """剥掉句首唤醒词和它后面的标点/空白：「电脑，打开计算器」→「打开计算器」"""
+    """剥掉句首唤醒词（词表最长优先）和它后面的标点/空白：「电脑，打开计算器」→「打开计算器」"""
     low = text.lower()
-    if low.startswith(wake) and len(low) > len(wake):
-        text = text[len(wake):]
+    for w in _wake_list(wake):
+        if low.startswith(w) and len(low) > len(w):
+            text = text[len(w):]
+            break
     return text.strip(" ，,。.！!？?：:、~～")
 
 def extract_text(ev):
@@ -549,11 +580,11 @@ class Bridge:
         return stop
 
     async def on_sentence(self, text, src=""):
-        wake = self.args.wake
+        wake = _wake_list(self.args.wake)
         norm = _norm_for_wake(text)
         tag = f" | {src}" if src else ""
-        # 唤醒词单独成句（「电脑」后停顿）：不当无效句丢弃，挂起等下一句拼接
-        if wake and not self.busy and strip_wake_prefix(norm, wake) == wake:
+        # 唤醒词单独成句（「电脑」后停顿）：不当无效句丢弃，挂起等下一句拼接（词表任一词算）
+        if wake and not self.busy and strip_wake_prefix(norm, wake) in wake:
             self.pending_wake = time.time()
             print(f"\n[唤醒] 收到唤醒词，{WAKE_JOIN_SEC} 秒内说的下一句直接执行（自动拼接）…", flush=True)
             return
@@ -622,9 +653,10 @@ class Bridge:
             }))
             first = json.loads(await asyncio.wait_for(ws.recv(), 10))
             mode = 'DRY' if self.args.dry_run else 'LIVE'
-            wake = self.args.wake or '(关闭)'
+            wakes = _wake_list(self.args.wake)
+            wake_disp = "、".join(wakes) or '(关闭)'
             print(f"[实时语音已连接] model={MODEL} asr=fun-asr(cloud) mode={mode}", flush=True)
-            print(f"[唤醒门] 喊「{wake}」或任务后{FOLLOWUP_SEC}秒内跟进；执行中喊「停/停止」即时刹车(<1s)", flush=True)
+            print(f"[唤醒门] 喊「{wake_disp}」或任务后{FOLLOWUP_SEC}秒内跟进；执行中喊「停/停止」即时刹车(<1s)", flush=True)
             if not self.args.stop_instant:
                 print("[刹车] 即时刹车已关闭(--no-stop-instant)，退回句末判定", flush=True)
             if not self.args.mem:
@@ -653,6 +685,7 @@ class Bridge:
             # 触发状态机：delta 的 stash 是累积全量文本（completed 事件不可靠，实测有时不来）
             # 规则：delta 流静默 QUIET_SEC 秒 → 视为整句完成并触发；completed 到达则立即触发（抢先）
             QUIET_SEC = 1.2
+            QUIET_SEC_WAV = 2.2   # wav 离线回放：ASR 分片延迟抖动大（实测 1.6-1.8s 空档）且无 VAD 事件兜底
             current = ""          # 累积转写
             fired = False         # 本句已触发过
             stop_pending = False  # 等待静默判定
@@ -663,12 +696,16 @@ class Bridge:
             buf = float(self.args.stop_buffer)
             instant_t = None      # 层1 缓冲起点（None=无即时刹车候选）
             instant_word = None
+            fired_src = None      # 上次触发来源（"静默"/"completed"/"即时刹车"）：续传撤销只认静默
+            last_fired_text = ""  # 上次触发的文本：delta 续传以其为前缀 → 是半句，撤销 fired 等整句
 
             def spawn_fire(text, src):
                 """fire 必须后台化：任务执行 8s 期间 recv 循环若内联 await fire 会被堵死，
                 delta 全部迟到，层1 快路永远看不到执行中的语音（离线测试实证）。"""
-                nonlocal fired, stop_pending, current, fire_tasks
+                nonlocal fired, stop_pending, current, fire_tasks, fired_src, last_fired_text
                 fired = True
+                fired_src = src
+                last_fired_text = text
                 stop_pending = False
                 current = ""
                 t = asyncio.create_task(fire(text, src))
@@ -716,7 +753,7 @@ class Bridge:
                             continue
                         if self.args.wav:
                             # 静默判定：有累积转写且已静默 → 触发
-                            if current.strip() and not fired and time.time() - last_delta_t > QUIET_SEC:
+                            if current.strip() and not fired and time.time() - last_delta_t > QUIET_SEC_WAV:
                                 print(flush=True)
                                 instant_t = None  # 静默路径接管，撤销即时刹车候选
                                 spawn_fire(current, "静默")
@@ -736,6 +773,8 @@ class Bridge:
                             and time.time() - self._wav_done_t > 12:
                         break
                     t = ev.get("type", "")
+                    if os.environ.get("BRIDGE_TRACE"):
+                        print(f"  [ev {time.time():.2f}] {t.split('.')[-1]} {json.dumps(ev, ensure_ascii=False)[:110]}", flush=True)
                     if "input_audio_transcription.delta" in t:
                         # DashScope 实测：text=已稳定前缀，stash=最新增量段，两者拼接才是全句
                         # （短句时 stash 自己就是累积全量；completed 事件到达时以它的整句为准）
@@ -749,12 +788,19 @@ class Bridge:
                             if after_completed:      # completed 后的新 delta = 新句（wav 模式边界）
                                 after_completed = False
                                 fired = False
+                            elif (fired and fired_src == "静默" and last_fired_text
+                                  and _squash_punct(d).startswith(_squash_punct(last_fired_text))
+                                  and len(_squash_punct(d)) > len(_squash_punct(last_fired_text))):
+                                # 静默判定被 delta 延迟抖动抢跑（半句先触发），续传以已触发文本为前缀
+                                # → 撤销 fired 等累积整句（实测 TTS 逗号停顿触发；不撤销后半句永远丢）
+                                fired = False
+                                fired_src = None
                             current = d
                             last_delta_t = time.time()
                             print(f"\r  [听…] {d[-60:]}", end="", flush=True)  # 实时滚字
                             # 层1 快路：busy 且句首命中极短停止词 → 进入缓冲（静默即刹）
                             if self.args.stop_instant and self.busy:
-                                bare = strip_wake(strip_wake_prefix(_norm_for_wake(d), wake), wake) if wake else _norm_for_wake(d)
+                                bare = strip_wake(strip_wake_prefix(_norm_for_wake(d), wakes), wakes) if wakes else _norm_for_wake(d)
                                 hit = instant_stop_hit(bare)
                                 if hit and instant_t is None:
                                     instant_t = time.time()
@@ -779,7 +825,7 @@ class Bridge:
                         self.tainted = self.busy  # 句子开始于任务执行期间 → 打污染标
                     elif t == "input_audio_buffer.speech_stopped":
                         stop_pending = True  # 服务端 VAD 判定说完，进入静默判定（层1 真刹也等这个）
-                    if self.args.wav and not fired and current.strip() and time.time() - last_delta_t > QUIET_SEC:
+                    if self.args.wav and not fired and current.strip() and time.time() - last_delta_t > QUIET_SEC_WAV:
                         print(flush=True)
                         spawn_fire(current, "静默")
             finally:
@@ -799,13 +845,68 @@ class Bridge:
                 if v["checked"]:
                     print(f"[声纹统计] 判定 {v['checked']} 次 → 拦截 {v['blocked']} 次", flush=True)
 
+def load_bridge_config(path=None):
+    """读 bridge.toml（项目目录，可选）。返回 (cfg_dict, path_or_None)。
+    无文件/解析失败 → ({}, None)，绝不阻断启动（解析失败打印一行提示）。"""
+    path = path or os.path.join(HERE, "bridge.toml")
+    if not os.path.isfile(path):
+        return {}, None
+    try:
+        import tomllib
+        with open(path, "rb") as f:
+            cfg = tomllib.load(f)
+        return (cfg if isinstance(cfg, dict) else {}), path
+    except Exception as e:
+        print(f"[配置] {path} 解析失败({type(e).__name__}: {e})，忽略并用默认值", flush=True)
+        return {}, None
+
+def apply_settings(args, cfg):
+    """合并优先级：命令行显式参数 > bridge.toml > 内置默认；写回 args 并设置模块级闸门参数。
+    返回生效摘要（log/banner 用）。"""
+    global FOLLOWUP_SEC, WAKE_JOIN_SEC, STOP_WORDS, VAD_THR
+    # 唤醒词：None=未指定 → 配置 → 默认「电脑」；''=显式关闭；'a,b'=词表
+    if args.wake is not None:
+        wakes, wake_src = parse_wake_arg(args.wake), "命令行"
+    elif "wake" in cfg:
+        wakes, wake_src = _wake_list(cfg["wake"]), "bridge.toml"
+    else:
+        wakes, wake_src = list(DEFAULT_WAKE), "默认"
+    args.wake = wakes
+    # 跟进窗口 / 拼接窗口
+    if args.followup_sec is not None:
+        FOLLOWUP_SEC = float(args.followup_sec)
+    elif "followup_sec" in cfg:
+        FOLLOWUP_SEC = float(cfg["followup_sec"])
+    args.followup_sec = FOLLOWUP_SEC
+    if "wake_join_sec" in cfg and args.wake_join_sec is None:
+        WAKE_JOIN_SEC = float(cfg["wake_join_sec"])
+    if args.wake_join_sec is not None:
+        WAKE_JOIN_SEC = float(args.wake_join_sec)
+    # 停止词表
+    if args.stop_words is not None:
+        STOP_WORDS = _parse_words(args.stop_words)
+    elif "stop_words" in cfg:
+        STOP_WORDS = _parse_words(cfg["stop_words"])
+    # VAD 阈值
+    if args.vad_thr is not None:
+        VAD_THR = args.vad_thr
+    elif "vad_thr" in cfg:
+        VAD_THR = float(cfg["vad_thr"])
+    args.vad_thr = VAD_THR
+    return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
+            "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS)}
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="只演示不真点")
     ap.add_argument("--wav", help="用 WAV 文件代替麦克风(测试)")
-    ap.add_argument("--wake", default="电脑", help="唤醒词(默认:电脑；传空字符串关闭唤醒门)")
+    ap.add_argument("--wake", default=None,
+                    help="唤醒词：默认用 bridge.toml 或「电脑」；逗号分隔多词「电脑,小助手」；传空字符串关闭唤醒门")
+    ap.add_argument("--followup-sec", type=float, default=None, help="跟进窗口秒数(默认 bridge.toml 或 25)")
+    ap.add_argument("--wake-join-sec", type=float, default=None, help="唤醒词挂起拼接窗口秒数(默认 bridge.toml 或 10)")
+    ap.add_argument("--stop-words", default=None, help="停止词表(逗号分隔，默认 bridge.toml 或内置)")
     ap.add_argument("--no-vad", action="store_true", help="关闭本地静音拦截(全部帧上云，调试用)")
-    ap.add_argument("--vad-thr", type=float, default=0.010, help="静音阈值RMS(默认0.010)")
+    ap.add_argument("--vad-thr", type=float, default=None, help="静音阈值RMS(默认 bridge.toml 或 0.010)")
     ap.add_argument("--vp", action=argparse.BooleanOptionalAction, default=True,
                     help="声纹门(默认开；未注册自动跳过；--no-vp 关闭)")
     ap.add_argument("--vp-thr", type=float, default=None, help="声纹阈值覆盖(默认用注册时校准值)")
@@ -820,13 +921,17 @@ def main():
     ap.add_argument("--no-log", action="store_true", help="关闭会话日志落盘")
     ap.add_argument("--log-dir", default=os.path.join(HERE, "logs"), help="会话日志目录(默认 ./logs)")
     args = ap.parse_args()
-    global VAD_THR
-    VAD_THR = args.vad_thr
+    cfg, cfg_path = load_bridge_config()
+    eff = apply_settings(args, cfg)
     if not KEY:
         print("错误: TOKEN_PLAN_API_KEY 未设置"); sys.exit(1)
     log_path = None if args.no_log else setup_logging(args.log_dir)
     if log_path:
         print(f"[日志] 本次会话全量落盘: {log_path}", flush=True)
+        print(f"[配置] 来源={'bridge.toml' if cfg_path else '默认(无 bridge.toml)'} | "
+              f"唤醒词={'/'.join(eff['wake']) or '关'}({eff['wake_src']}) "
+              f"跟进={eff['followup_sec']:.0f}s 拼接={eff['wake_join_sec']:.0f}s "
+              f"vad_thr={eff['vad_thr']} 停止词={eff['stop_words']}个", flush=True)
     try:
         asyncio.run(Bridge(args).run())
         print("[退出] 会话正常结束")

@@ -52,8 +52,22 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 | 刹车 | 执行中喊「停止 / 停停停 / 算了 / 取消」 | 重复字压缩匹配，立即杀进程 |
 | 自言自语 | 任务期间说的闲话 | 自动过滤不执行（`[过滤]` 标记） |
 
-`VOICE-DRY.bat` 只打印会做什么不动鼠标；参数：`--wake`（换唤醒词）、`--mem`（开记忆）、
-`--vad-thr`（静音阈值）、`--no-vad`（关 VAD 调试）、`--wav x.wav`（离线测试）。
+`VOICE-DRY.bat` 只打印会做什么不动鼠标；参数：`--wake`（换唤醒词，逗号分隔多个：`电脑,小助手`）、`--mem`（开记忆）、
+`--followup-sec`（跟进窗口）、`--stop-words`（停止词表）、`--vad-thr`（静音阈值）、`--no-vad`（关 VAD 调试）、`--wav x.wav`（离线测试）。
+
+### 配置化（bridge.toml）
+
+与 `voice_bridge.py` 同目录的 `bridge.toml` 持久化闸门参数（改完存盘下次启动生效）：
+
+```toml
+wake = ["电脑", "小助手"]   # 唤醒词表：任一词句首命中即唤醒；[] 关闭唤醒门
+followup_sec = 25          # 跟进窗口
+wake_join_sec = 10         # 唤醒词挂起拼接窗口
+vad_thr = 0.010            # VAD 静音阈值
+# stop_words = [...]       # 可选：覆盖内置停止词表
+```
+
+优先级：**命令行参数 > bridge.toml > 内置默认**；无文件时行为与默认完全一致。启动日志 `[配置]` 行显示生效值。
 
 ### 声纹门（只听主人的）
 
@@ -81,7 +95,7 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 
 - [x] `add-immediate-stop-brake` — 停止词即时刹车两层判定：正则快路（400ms 缓冲）+ 语义慢路（{STOP|CONTINUE}）✅ v0.2.0
 - [x] `add-voiceprint-gate` — 本地声纹门（resemblyzer）：区分说话人，只听主人的 ✅ v0.3.0（待真人注册复核）
-- [ ] `multi-wake-config` — 多唤醒词 + bridge.toml 配置化
+- [x] `multi-wake-config` — 多唤醒词 + bridge.toml 配置化 ✅（待归档）
 - [ ] `add-local-kws-wake` — 本地关键词唤醒，唤醒词音频不出本地
 - [ ] `add-roi-crop-vision` — inspect ROI 裁剪省 vision token
 - [x] `add-test-run-logs` — 测试过程日志留存：每次会话自动落盘完整决策链 ✅ v0.2.0
