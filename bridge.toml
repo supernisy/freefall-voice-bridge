@@ -37,8 +37,26 @@ roi = "on"
 #   off  = 关闭记忆（零召回零落档）
 mem = "auto"
 
-# 执行器（手眼）适配器（decouple-executor-port）：默认 freefall；未来可换 skydive 等适配器
+# 执行器（手眼）适配器（decouple-executor-port）：默认 freefall；可换 skydive 升级适配器
 executor = "freefall"
+# skydive 升级适配器命令模板（add-skydive-executor-adapter；可选，{text} 占位）
+# 例：skydive_cmd = "skydive run --text {text}"  或数组形式（路径含空格推荐）：
+# skydive_cmd = ["C:\\Program Files\\Skydive\\skydive.exe", "run", "--text", "{text}"]
+
+# 规划模型（手的大脑，split-input-layer）：接入新 AI 只改这里；层2 语义判定跟随同一配置
+planner_model = "qwen3.8-flash"
+planner_base_url = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+planner_key_env = "TOKEN_PLAN_API_KEY"
+
+# 输入层 ASR 通道（split-input-layer）：
+#   dashscope = 默认：Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr，云端流式，需 key）
+#   local     = 本地 SenseVoice-Small 离线（sherpa-onnx，纯 CPU，无 key；模型缺失自动回退 dashscope）
+asr = "dashscope"
+# 云端实时模型名 / 转写模型名（可换套餐内其他模型）
+realtime_model = "qwen-audio-3.0-realtime-plus"
+stt_model = "fun-asr"
+# 本地模型路径（留空自动找 models/sensevoice/ 或 ~/.dsh/voice/sensevoice/）
+# asr_model = "C:\\Users\\super\\.dsh\\voice\\sensevoice"
 
 # 语音会话工作记忆（add-session-working-memory）：进程内最近几轮「任务+成败+动作摘要」，供指代锚定
 #   on  = 开启（默认）：执行前注入 [会话上下文]（「再大一点」「换一个」「刚才那个」能被理解）

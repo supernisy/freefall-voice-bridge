@@ -11,9 +11,11 @@
 
 ```
 麦克风 ──► 本地 KWS 唤醒门（sherpa-onnx 拼音关键词，未命中不出本地）──► 本地能量 VAD（静音本地拦截）
-       ──► Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
+       ──► ASR 通道（asr_providers.py，--asr dashscope|local）：
+             dashscope（默认）= Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
+             local = 本地 SenseVoice-Small 离线（sherpa-onnx，CPU 无 key，增量复解滚字）
        ──► 车机式闸门（唤醒词 + 跟进窗口 + 停止词 + 执行中过滤，纯文本规则零 token）
-       ──► freefall（planner=qwen3.8-flash 视觉+toolcall，decider=local 规则零 token）
+       ──► 执行器（executors.py 可插拔，默认 freefall：planner=qwen3.8-flash 可配置 视觉+toolcall，decider=local 规则零 token；可换 skydive 升级适配器）
             └─ 截图固定 1280 长边档 + 变化门控（屏幕没变不截）+ ROI 裁剪（inspect 过哪块下轮只送哪块 + 320 缩略图）
        ──► 语音会话工作记忆（最近 5 轮任务+成败+动作摘要，进程内 ≤600B，指代锚点）
        ──► 座舱管家记忆（默认 auto）：座舱库自包含（管家 L1~L3 + 背景底库 L4，本机维护）+ 声纹身份过滤 + 预算控制
@@ -56,7 +58,44 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `VOICE-DRY.bat` 只打印会做什么不动鼠标；参数：`--wake`（换唤醒词，逗号分隔多个：`电脑,小助手`）、`--mem auto|full|off`（座舱记忆档位，默认 auto）、`--executor`（执行器适配，默认 freefall）、
 `--followup-sec`（跟进窗口）、`--stop-words`（停止词表）、`--vad-thr`（静音阈值）、`--no-vad`（关 VAD 调试）、`--wav x.wav`（离线测试）、
 `--kws on|off`（本地 KWS 唤醒门，默认 on；off 退回纯文本唤醒门）、`--kws-thr`（命中阈值，越大越严）、`--wav-mic`（离线模拟麦克风走 KWS+VAD 全链路）、
-`--roi on|off`（ROI 裁剪送视觉，默认 on）、`--workmem on|off`（会话工作记忆，默认 on；`--workmem-turns` / `--workmem-ttl`）、`--text "…"`/`--text -`（文字输入模式，跳过音频层）。
+`--roi on|off`（ROI 裁剪送视觉，默认 on）、`--workmem on|off`（会话工作记忆，默认 on；`--workmem-turns` / `--workmem-ttl`）、`--text "…"`/`--text -`（文字输入模式，跳过音频层）、
+`--asr dashscope|local`（输入层 ASR 通道，默认 dashscope；`--asr-model` 指定本地模型）、`--realtime-model` / `--stt-model`（云端模型名）、
+`--planner-model` / `--planner-base-url` / `--planner-key-env`（规划模型切换，接新 AI 只改配置）、`--skydive-cmd`（skydive 适配器命令模板）。
+
+### 输入层细分（v0.11.0，耳朵可换：云端 / 本地离线 + 新 AI 可切）
+
+输入层不再和 DashScope 实时 WS 焊死：`asr_providers.py` 定义 `AsrChannel` 契约（`open / send / commit / recv / close` → 归一化事件 `delta / completed / speech_started / speech_stopped`），主循环只消费事件，闸门/刹车/记忆/执行器零改动。
+
+| 通道 | 转写引擎 | 依赖 | 说明 |
+|------|----------|------|------|
+| `dashscope`（默认） | 云端 `qwen-audio-3.0-realtime-plus` + `fun-asr` | 网络 + `TOKEN_PLAN_API_KEY` | 行为与原版一致；`--realtime-model` / `--stt-model` 可换套餐内模型 |
+| `local` | 本地 SenseVoice-Small int8（sherpa-onnx） | 仅 CPU，**无 key** | 说话中每 0.5s 增量复解推 `[听…]` 滚字（即时刹车可见「停」）；VAD 释放后 ~0.2s 收句；模型缺失自动回退 dashscope |
+
+```bash
+python voice_bridge.py --wav kws_wake_open.wav --wav-mic --asr local --wake 电脑 --fake-busy 1   # 本地全链路（无需 key）
+python voice_bridge.py --asr local          # 真麦克风本地识别
+python voice_bridge.py --asr local --asr-model D:\models\sensevoice
+```
+
+- 本地模型定位顺序：`--asr-model`（错路径明确报不可用，不偷偷换模型）> 环境变量 `FREEFALL_SENSEVOICE_MODEL` > `models/sensevoice/` > `~/.dsh/voice/sensevoice/`（需 `.onnx` + 同目录 `tokens.txt`）
+- 启动打印 `[ASR] 通道=dashscope（云端实时 WS（…））` / `[ASR] 通道=local（本地 SenseVoice-Small int8…）`
+- **规划模型可切换**：`--planner-model`（默认 `qwen3.8-flash`）、`--planner-base-url`（默认 Token Plan 兼容网关）、`--planner-key-env`（默认 `TOKEN_PLAN_API_KEY`）；`executors.planner_env` 统一给 freefall 与层2 语义判定注入模型/网关/key——接入新 AI 只改配置（也支持 `bridge.toml` 的 `planner_model / planner_base_url / planner_key_env`）
+
+### skydive 升级适配器（v0.12.0，官方/更强 computer-use agent 的接入壳）
+
+`executors.py` 注册了 `skydive` 执行器，与 freefall 走同一 `Executor` 契约（换手零改语音层）：
+
+```bash
+# 装上官方 Skydive 后：默认契约 `skydive run --text <任务>`
+python voice_bridge.py --executor skydive
+# 或命令行模板可配（{text} 占位；无占位自动追加 --text；--dry-run 时追加 --dry-run）
+python voice_bridge.py --executor skydive --skydive-cmd "C:\Program Files\Skydive\skydive.exe run --text {text}"
+```
+
+- 事件流支持 JSONL（`{"type":"action|cmd","cmd":"click 10 20"}` / `{"type":"result","text":"…"}` / `{"type":"error",…}`）与文本前缀行（`action:` / `result:` / `error:`）；动作摘要保留最后 3 条写入 `bridge.last_actions`（会话工作记忆指代锚点自动生效）
+- 环境透传 `SKYDIVE_API_KEY`（默认取规划 key）、`SKYDIVE_BASE_URL`（默认取 `planner_base_url`）；子进程挂 `bridge.proc` 供「停止」刹车 kill
+- **未安装也不崩**：找不到可执行文件时打印安装/配置指引并返回 127，不污染状态；默认执行器仍是 freefall
+- 配置：`bridge.toml` `skydive_cmd`（数组或字符串模板，含空格路径推荐数组）/ 命令行 `--skydive-cmd`（CLI > toml > 默认）
 
 ### 语音会话工作记忆（v0.10.0，指代上下文）
 
@@ -102,6 +141,14 @@ vad_thr = 0.010            # VAD 静音阈值
 kws = "on"                 # 本地 KWS 唤醒门（off=退回纯文本唤醒门）
 kws_thr = 0.25             # KWS 命中阈值（越大越严）
 roi = "on"                 # ROI 裁剪送视觉（off=每轮全屏）
+asr = "dashscope"          # 输入层 ASR 通道：dashscope（云端实时）| local（本地 SenseVoice 离线，无 key）
+realtime_model = "qwen-audio-3.0-realtime-plus"  # 云端实时模型名
+stt_model = "fun-asr"      # 云端转写模型名
+planner_model = "qwen3.8-flash"                   # 规划模型（接新 AI 只改这里）
+planner_base_url = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+planner_key_env = "TOKEN_PLAN_API_KEY"            # 规划模型 key 所在环境变量名
+# asr_model = "C:\\...\\sensevoice"               # 本地模型目录（留空自动找）
+# skydive_cmd = ["skydive", "run", "--text", "{text}"]  # skydive 升级适配器命令模板
 # stop_words = [...]       # 可选：覆盖内置停止词表
 ```
 
@@ -140,11 +187,15 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 - [x] `add-immediate-stop-brake` — 停止词即时刹车两层判定：正则快路（400ms 缓冲）+ 语义慢路（{STOP|CONTINUE}）✅ v0.2.0
 - [x] `add-voiceprint-gate` — 本地声纹门（resemblyzer）：区分说话人，只听主人的 ✅ v0.3.0（待真人注册复核）
 - [x] `multi-wake-config` — 多唤醒词 + bridge.toml 配置化 ✅（待归档）
-- [ ] `add-local-kws-wake` — 本地关键词唤醒，唤醒词音频不出本地
-- [ ] `add-roi-crop-vision` — inspect ROI 裁剪省 vision token
+- [x] `add-local-kws-wake` — 本地关键词唤醒（sherpa-onnx KWS，唤醒词音频不出本地）✅ v0.5.0
+- [x] `add-roi-crop-vision` — inspect ROI 裁剪省 vision token（实测图像 token -66.2%）✅ v0.6.0
 - [x] `add-test-run-logs` — 测试过程日志留存：每次会话自动落盘完整决策链 ✅ v0.2.0
 - [x] 座舱管家记忆（v0.7.0，memory-source-policy）：座舱库自包含（管家层 L1~L3 + 背景底库 L4：个人库 741 条不蒸馏副本已迁入，两库分开维护不互通）+ 声纹身份过滤 + 预算/标签/意图控制，`--mem auto`（默认）
-- [x] 执行器插拔契约（v0.8.0，decouple-executor-port）：`executors.py` 钩子，默认 freefall，可换未来升级版
+- [x] 执行器插拔契约（v0.8.0，decouple-executor-port）：`executors.py` 钩子，默认 freefall，可换升级适配器
+- [x] 文字输入模式（v0.9.0，add-text-input-mode）：`--text "…"` / `--text -` 打字=说话，记忆开发零音频依赖
+- [x] 语音会话工作记忆（v0.10.0，add-session-working-memory）：进程内最近 5 轮任务+成败+动作摘要，接住「再大一点/换一个/刚才那个」
+- [x] 输入层细分 + 新 AI 接入（v0.11.0，split-input-layer）：`AsrChannel` 契约、dashscope 云端 / local SenseVoice 本地通道、planner 模型/网关可配置
+- [x] skydive 升级适配器（v0.12.0，add-skydive-executor-adapter）：`SkydiveExecutor` 命令模板可配、JSONL 事件/动作摘要、缺失安全降级 127
 
 ## License
 

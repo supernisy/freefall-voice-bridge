@@ -9,9 +9,10 @@
 |---|---|---|
 | `voice-gate` | 唤醒门（句首匹配+挂起拼接10s）、跟进窗口25s、停止词重复压缩、执行中过滤 | ✅ 已交付 |
 | `audio-ingestion` | 本地能量 VAD（省 60-80% 音频量）、流式触发状态机（delta 拼接+静默兜底）、实时 WS 转写 | ✅ 已交付 |
-| `task-execution` | qwen3.8-flash 规划、max-turns 8 兜底、逐行流式展示、自主结束循环 | ✅ 已交付 |
+| `task-execution` | qwen3.8-flash 规划（模型/网关可配）、max-turns 8 兜底、逐行流式展示、自主结束循环；执行器可插拔（默认 freefall / `skydive` 升级适配器） | ✅ 已交付 |
 | `memory-bridge` | 座舱管家记忆（v0.7.0）：座舱库自包含（管家层 L1~L3 + 背景底库 L4：个人库 741 条不蒸馏副本，`seed_cabin.py`）+ 声纹身份过滤 + 上云前预算/标签/意图控制；**默认 auto 开启**（`--mem auto\|full\|off`），两库分开维护不互通、语音桥不读个人库 | ✅ 已交付 |
 | `capture-config` | 截图档位 1280x800（freefall.toml 钉住，JPEG q70，fps 4） | ✅ 已交付 |
+| `input-layer` | 输入层 ASR 通道契约（`asr_providers.py`）：`dashscope` 云端实时 / `local` 本地 SenseVoice 离线（无 key）；规划模型/网关可切换（新 AI 接入只改配置） | ✅ 已交付 |
 
 ## 📋 待办需求（进度实时更新）
 
@@ -27,17 +28,17 @@
 | 8 | `decouple-executor-port` | 执行器（手眼）钩子契约：`executors.py`（name/capabilities/run + 注册表）插拔，默认 freefall，未来预留 `skydive` 等升级版；语音层零改动换手。**已实现+验证 ✅（14/14 单测 + 回归 PASS）** | task-execution | — | 5/5 |
 | 9 | `add-text-input-mode` | 文字输入模式（v0.9.0）：`--text "…"` / `--text -`（交互式文字座舱 REPL），打字=说话，跳过麦克风/KWS/VAD/ASR/声纹，走同一 `on_sentence` 闸门→记忆→执行器→落档；记忆开发/自测零音频依赖，无 KEY 也能记住/召回。**已实现+验证 ✅（25/25 单测 + 回归全过；已归档）** | text-input | — | 3/3 |
 | 10 | `add-session-working-memory` | 语音会话工作记忆（v0.10.0）：进程内最近 5 轮任务+成败+动作摘要（TTL 300s / ≤600B / 不落盘），执行前注入 `[会话上下文]` 接住「再大一点」「换一个」「刚才那个」；独立于 LMR 长期记忆（`--workmem on\|off` / `--workmem-turns` / `--workmem-ttl` + `bridge.toml`）；执行器可选 `bridge.last_actions` 动作摘要（freefall `actions.digest`）。**已实现+验证 ✅（56/56 单测 + 文字座舱真 planner 指代实测 + 回归全过；已归档）** | session-memory | — | 4/4 |
+| 11 | `split-input-layer` | 输入层细分 + 新 AI 接入（v0.11.0）：`asr_providers.py` `AsrChannel` 契约——`dashscope` 云端实时（可换 `--realtime-model`/`--stt-model`）与 `local` 本地 SenseVoice-Small 离线（CPU 无 key，增量复解滚字，缺失自动回退）；`voice_bridge` 主循环只认归一化事件；规划模型/网关/key 环境变量可切换（`--planner-model`/`--planner-base-url`/`--planner-key-env`，接新 AI 只改配置）。**已实现+验证 ✅（53/53 单测 + 无 key 本地 ASR 端到端 + 真 planner dry-run + dashscope 回归 PASS；已归档）** | input-layer | — | 6/6 |
+| 12 | `add-skydive-executor-adapter` | skydive 升级适配器（v0.12.0）：`SkydiveExecutor` 注册（能力 `stdout.events/jsonl.events/actions.digest/dry_run`）；`skydive_cmd` 命令模板（`{text}` 占位/自动追加/dry-run）可配；JSONL 与文本前缀事件解析、动作摘要写 `bridge.last_actions`；环境透传 `SKYDIVE_API_KEY/SKYDIVE_BASE_URL`；子进程挂 `bridge.proc` 供刹车；未安装安全返回 127 + 指引。**已实现+验证 ✅（44/44 单测 + 假 skydive 子进程 + 文字座舱换手端到端；已归档）** | task-execution | — | 5/5 |
 
-> #1~#10 全部实现完成，待 #1/#4 真麦克风日常复核、#2 真人注册声纹后一起走 `openspec archive` 归档（#9 文字输入、#10 会话工作记忆已全量验证并归档）。文字座舱已就绪：后续座舱记忆/工作记忆开发可直接用 `--text` 纯文字驱动。
+> #1~#12 全部实现完成，待 #1/#4 真麦克风日常复核、#2 真人注册声纹后一起走 `openspec archive` 归档（#9~#12 已全量验证并归档）。文字座舱已就绪：后续开发可直接用 `--text` 纯文字驱动；输入层已细分（可切本地/云端通道、可接新 AI）。
 
 ## ⏭️ 后续路线（未立项，等用户点名）
 
 | 方向 | 说明 |
 |---|---|
-| 输入层细分 + 新 AI 接入 | 耳朵/ASR 响应延迟优化，多 realtime/ASR provider、多 planner 模型可切换 |
-| Harness 编排优化 | 用 Harness 方式组织整套「耳朵→闸门→记忆→手→播报」流程与评测 |
+| Harness 编排优化 | 用 Harness 方式组织整套「耳朵→闸门→记忆→手→播报」流程与各段耗时打点/评测 |
 | 座舱 ↔ 个人记忆显式迁移 | 两库已定分开维护、不互通；需要搬运时走显式复制/导入（如 `seed_cabin.py`），不做自动同步 |
-| `skydive` 升级适配器 | 待官方/更强 computer-use agent 可用后，在 `executors.py` 加一个适配器即可换手 |
 
 ## 常用命令
 
