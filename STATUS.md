@@ -25,8 +25,9 @@
 | 6 | `add-test-run-logs` | 测试过程日志留存：每次会话自动落盘完整决策链，**已实现+验证 ✅**（tee 双写、留 100 个、--no-log 可关） | run-logging | — | 5/5 |
 | 7 | `memory-source-policy` | 对标座舱的电脑管家记忆口径（拍板 2026-12-20）：座舱库自包含（管家层 L1 偏好/L2 场景/L3 经历 + 背景底库 L4 = 个人库 741 条不蒸馏副本已迁入，742 条）、声纹身份过滤（guest 零注入）、注入前预算 1024B+来源标签、口述「记住」写 L1、`--mem auto\|full\|off` 默认 auto；两库分开维护不互通。**已实现+实测 ✅（39/39 单测 + 真实库分层召回实测 + 回归 PASS）** | memory-bridge | — | 10/10 |
 | 8 | `decouple-executor-port` | 执行器（手眼）钩子契约：`executors.py`（name/capabilities/run + 注册表）插拔，默认 freefall，未来预留 `skydive` 等升级版；语音层零改动换手。**已实现+验证 ✅（14/14 单测 + 回归 PASS）** | task-execution | — | 5/5 |
+| 9 | `add-text-input-mode` | 文字输入模式（v0.9.0）：`--text "…"` / `--text -`（交互式文字座舱 REPL），打字=说话，跳过麦克风/KWS/VAD/ASR/声纹，走同一 `on_sentence` 闸门→记忆→执行器→落档；记忆开发/自测零音频依赖，无 KEY 也能记住/召回。**已实现+验证 ✅（25/25 单测 + 回归全过）** | text-input | — | 3/3 |
 
-> #1~#8 全部实现完成，待 #1/#4 真麦克风日常复核、#2 真人注册声纹后一起走 `openspec archive` 归档。
+> #1~#9 全部实现完成，待 #1/#4 真麦克风日常复核、#2 真人注册声纹后一起走 `openspec archive` 归档（`add-text-input-mode` 已全量验证并归档，规格 `text-input`）。文字座舱已就绪：后续座舱记忆/工作记忆开发可直接用 `--text` 纯文字驱动。
 
 ## ⏭️ 后续路线（未立项，等用户点名）
 

@@ -55,7 +55,18 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `VOICE-DRY.bat` 只打印会做什么不动鼠标；参数：`--wake`（换唤醒词，逗号分隔多个：`电脑,小助手`）、`--mem auto|full|off`（座舱记忆档位，默认 auto）、`--executor`（执行器适配，默认 freefall）、
 `--followup-sec`（跟进窗口）、`--stop-words`（停止词表）、`--vad-thr`（静音阈值）、`--no-vad`（关 VAD 调试）、`--wav x.wav`（离线测试）、
 `--kws on|off`（本地 KWS 唤醒门，默认 on；off 退回纯文本唤醒门）、`--kws-thr`（命中阈值，越大越严）、`--wav-mic`（离线模拟麦克风走 KWS+VAD 全链路）、
-`--roi on|off`（ROI 裁剪送视觉，默认 on）。
+`--roi on|off`（ROI 裁剪送视觉，默认 on）、`--text "…"`/`--text -`（文字输入模式，跳过音频层）。
+
+### 文字输入模式（v0.9.0，打字=说话）
+
+语音链路本质是「语音 → 文字」，闸门、座舱记忆、执行器本来就只吃文字。不想开麦或调记忆时可直接打字：
+
+```bash
+python voice_bridge.py --text "电脑，打开记事本"   # 单句/多行直接当一句「说的话」，跑完退出
+python voice_bridge.py --text -                    # 交互式文字座舱：逐行输入，空行退出（提示符 你> ）
+```
+
+完全跳过麦克风/KWS/VAD/实时转写/声纹，走与语音相同的 `on_sentence`：唤醒门/跟进窗口 → 口述「记住…」写座舱 L1 → 召回注入 → 执行器 → 自动落档 L3。`--wake`/`--mem`/`--dry-run`/`--fake-busy`/`--executor` 照常生效；文字模式不强制 `TOKEN_PLAN_API_KEY`（口述记住/召回可无 key，真执行时由执行器使用）。
 
 ### 本地 KWS 唤醒门（唤醒词音频不出本地）
 

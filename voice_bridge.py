@@ -1,6 +1,6 @@
 """
 direct voice control bridge — 对着麦克风说话，直接驱动 freefall 执行。
-版本 0.8.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
+版本 0.9.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
 
 耳朵 = Token Plan 实时模型 qwen-audio-3.0-realtime-plus 的云端 ASR (fun-asr)
 手   = freefall + qwen3.8-flash (视觉 + tool call)
@@ -21,6 +21,8 @@ direct voice control bridge — 对着麦克风说话，直接驱动 freefall �
 用法：
   python voice_bridge.py                    # 真麦克风，真执行 (--live)
   python voice_bridge.py --dry-run          # 只打印会做什么，不动鼠标
+  python voice_bridge.py --text "电脑，打开记事本"   # 文字输入模式：打字=说话（跳过音频层）
+  python voice_bridge.py --text -           # 交互式文字座舱（逐行输入，空行退出）
   python voice_bridge.py --wav x.wav        # 用 WAV 当麦克风 (测试)
   python voice_bridge.py --wake 小助手      # 自定义唤醒词
   python voice_bridge.py --wake ""          # 关闭唤醒门（全部响应，测试用）
@@ -610,10 +612,50 @@ class Bridge:
             return
         await self._run_task(cleaned, src)
 
+    def _print_runtime_banner(self):
+        """执行器 + 记忆档位横幅（语音模式与文字模式共用，口径一致）。"""
+        ex = get_executor(self.args.executor)
+        print(f"[执行器] {ex.name}（可插拔；能力: {', '.join(sorted(ex.capabilities)) or '基础'}）", flush=True)
+        if self.args.mem == "off":
+            print("[记忆] 已关闭（--mem off）", flush=True)
+        else:
+            print(f"[记忆] 档位={self.args.mem}：座舱库 管家 L1~L3 召回+落档 / 背景底库 L4 "
+                  f"{'仅显式意图查询' if self.args.mem == 'auto' else '全查'}；"
+                  f"非主人零注入（本机独立维护，不读个人库）", flush=True)
+
+    async def _run_text(self):
+        """文字输入模式（add-text-input-mode）：打字即「你说的话」。
+        音频层（麦克风/KWS/VAD/实时转写/声纹）只是把语音变成文字——记忆、闸门、执行器本来就吃 text，
+        所以文字模式完全跳过音频链路，直接走与语音相同的 on_sentence（闸门→口述记住→召回→执行→落档）。"""
+        mode = "DRY" if self.args.dry_run else "LIVE"
+        wakes = _wake_list(self.args.wake)
+        wake_disp = "、".join(wakes) or "(关闭)"
+        print(f"[文字输入模式] 打字=说话（跳过麦克风/KWS/VAD/ASR/声纹） mode={mode}", flush=True)
+        print(f"[唤醒门] 句首喊「{wake_disp}」或任务后{FOLLOWUP_SEC}秒内跟进；--wake '' 关闭唤醒门", flush=True)
+        self._print_runtime_banner()
+        raw = self.args.text
+        if raw == "-":
+            interactive = sys.stdin.isatty()
+            if interactive:
+                print("[文字座舱] 输入一句话（如「电脑，打开记事本」），空行或 Ctrl+C 退出。", flush=True)
+            while True:
+                try:
+                    line = await asyncio.to_thread(input, "你> " if interactive else "")
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if not line.strip():
+                    break
+                await self.on_sentence(line.strip(), "文字")
+        else:
+            for line in str(raw).splitlines():
+                if line.strip():
+                    await self.on_sentence(line.strip(), "文字")
+
     async def run(self):
         self.loop = asyncio.get_running_loop()
-        # 声纹档案懒加载：--no-vp 或未注册时自动跳过
-        if self.args.vp:
+        text_mode = getattr(self.args, "text", None) is not None
+        # 声纹档案懒加载：--no-vp 或未注册时自动跳过（文字模式跳过声纹：没有音频）
+        if self.args.vp and not text_mode:
             self.vp_prof = load_profile()
             if self.vp_prof is None:
                 print("[声纹] 未注册（python vp_gate.py enroll 注册后自动生效）", flush=True)
@@ -627,7 +669,7 @@ class Bridge:
         wakes0 = _wake_list(self.args.wake)
         self.kws_active = False
         self.kws = None
-        if self.args.kws != "off" and wakes0 and (not self.args.wav or self.args.wav_mic):
+        if self.args.kws != "off" and wakes0 and not text_mode and (not self.args.wav or self.args.wav_mic):
             try:
                 from kws_gate import KwsGate
                 g = KwsGate(wakes0, model_dir=self.args.kws_model,
@@ -638,6 +680,10 @@ class Bridge:
                     self.kws_why = g.why
             except Exception as e:
                 self.kws_why = f"{type(e).__name__}: {e}"
+        # 文字输入模式：不连实时语音、不开麦克风，直接打字走完整闸门→记忆→执行器链路
+        if text_mode:
+            await self._run_text()
+            return
         async with websockets.connect(
             URL, additional_headers={"Authorization": f"Bearer {KEY}"},
             open_timeout=15, ping_interval=None, max_size=2**22,
@@ -670,14 +716,7 @@ class Bridge:
                 print(f"[KWS] 不可用（{self.kws_why}）→ 降级纯文本唤醒门", flush=True)
             if not self.args.stop_instant:
                 print("[刹车] 即时刹车已关闭(--no-stop-instant)，退回句末判定", flush=True)
-            ex = get_executor(self.args.executor)
-            print(f"[执行器] {ex.name}（可插拔；能力: {', '.join(sorted(ex.capabilities)) or '基础'}）", flush=True)
-            if self.args.mem == "off":
-                print("[记忆] 已关闭（--mem off）", flush=True)
-            else:
-                print(f"[记忆] 档位={self.args.mem}：座舱库 管家 L1~L3 召回+落档 / 背景底库 L4 "
-                      f"{'仅显式意图查询' if self.args.mem == 'auto' else '全查'}；"
-                      f"非主人零注入（本机独立维护，不读个人库）", flush=True)
+            self._print_runtime_banner()
 
             stream = None
             pump_task = None
@@ -953,6 +992,9 @@ def apply_settings(args, cfg):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="只演示不真点")
+    ap.add_argument("--text", default=None, metavar="TEXT",
+                    help="文字输入模式：把文字当「你说的话」，跳过麦克风/KWS/VAD/ASR/声纹，"
+                         "直接走闸门→记忆→执行器→落档；传 - 从 stdin 逐行读（交互式文字座舱，空行退出）")
     ap.add_argument("--wav", help="用 WAV 文件代替麦克风(测试)")
     ap.add_argument("--wake", default=None,
                     help="唤醒词：默认用 bridge.toml 或「电脑」；逗号分隔多词「电脑,小助手」；传空字符串关闭唤醒门")
@@ -992,7 +1034,7 @@ def main():
     eff = apply_settings(args, cfg)
     if args.executor not in EXECUTORS:
         print(f"错误: 未知执行器 '{args.executor}'（可用: {', '.join(executors_available())}）"); sys.exit(1)
-    if not KEY:
+    if not KEY and args.text is None:
         print("错误: TOKEN_PLAN_API_KEY 未设置"); sys.exit(1)
     log_path = None if args.no_log else setup_logging(args.log_dir)
     if log_path:
