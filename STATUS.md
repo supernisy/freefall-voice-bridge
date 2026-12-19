@@ -25,15 +25,15 @@
 | 6 | `add-test-run-logs` | 测试过程日志留存：每次会话自动落盘完整决策链，**已实现+验证 ✅**（tee 双写、留 100 个、--no-log 可关） | run-logging | — | 5/5 |
 | 7 | `memory-source-policy` | 对标座舱的电脑管家记忆口径（拍板 2026-12-20）：座舱库自包含（管家层 L1 偏好/L2 场景/L3 经历 + 背景底库 L4 = 个人库 741 条不蒸馏副本已迁入，742 条）、声纹身份过滤（guest 零注入）、注入前预算 1024B+来源标签、口述「记住」写 L1、`--mem auto\|full\|off` 默认 auto；两库分开维护不互通。**已实现+实测 ✅（39/39 单测 + 真实库分层召回实测 + 回归 PASS）** | memory-bridge | — | 10/10 |
 | 8 | `decouple-executor-port` | 执行器（手眼）钩子契约：`executors.py`（name/capabilities/run + 注册表）插拔，默认 freefall，未来预留 `skydive` 等升级版；语音层零改动换手。**已实现+验证 ✅（14/14 单测 + 回归 PASS）** | task-execution | — | 5/5 |
-| 9 | `add-text-input-mode` | 文字输入模式（v0.9.0）：`--text "…"` / `--text -`（交互式文字座舱 REPL），打字=说话，跳过麦克风/KWS/VAD/ASR/声纹，走同一 `on_sentence` 闸门→记忆→执行器→落档；记忆开发/自测零音频依赖，无 KEY 也能记住/召回。**已实现+验证 ✅（25/25 单测 + 回归全过）** | text-input | — | 3/3 |
+| 9 | `add-text-input-mode` | 文字输入模式（v0.9.0）：`--text "…"` / `--text -`（交互式文字座舱 REPL），打字=说话，跳过麦克风/KWS/VAD/ASR/声纹，走同一 `on_sentence` 闸门→记忆→执行器→落档；记忆开发/自测零音频依赖，无 KEY 也能记住/召回。**已实现+验证 ✅（25/25 单测 + 回归全过；已归档）** | text-input | — | 3/3 |
+| 10 | `add-session-working-memory` | 语音会话工作记忆（v0.10.0）：进程内最近 5 轮任务+成败+动作摘要（TTL 300s / ≤600B / 不落盘），执行前注入 `[会话上下文]` 接住「再大一点」「换一个」「刚才那个」；独立于 LMR 长期记忆（`--workmem on\|off` / `--workmem-turns` / `--workmem-ttl` + `bridge.toml`）；执行器可选 `bridge.last_actions` 动作摘要（freefall `actions.digest`）。**已实现+验证 ✅（56/56 单测 + 文字座舱真 planner 指代实测 + 回归全过；已归档）** | session-memory | — | 4/4 |
 
-> #1~#9 全部实现完成，待 #1/#4 真麦克风日常复核、#2 真人注册声纹后一起走 `openspec archive` 归档（`add-text-input-mode` 已全量验证并归档，规格 `text-input`）。文字座舱已就绪：后续座舱记忆/工作记忆开发可直接用 `--text` 纯文字驱动。
+> #1~#10 全部实现完成，待 #1/#4 真麦克风日常复核、#2 真人注册声纹后一起走 `openspec archive` 归档（#9 文字输入、#10 会话工作记忆已全量验证并归档）。文字座舱已就绪：后续座舱记忆/工作记忆开发可直接用 `--text` 纯文字驱动。
 
 ## ⏭️ 后续路线（未立项，等用户点名）
 
 | 方向 | 说明 |
 |---|---|
-| 语音会话工作记忆 | 短期指代上下文（「再大一点」「换一个」「刚才那个」）——车机记忆的灵魂，目前每句都是独立任务 |
 | 输入层细分 + 新 AI 接入 | 耳朵/ASR 响应延迟优化，多 realtime/ASR provider、多 planner 模型可切换 |
 | Harness 编排优化 | 用 Harness 方式组织整套「耳朵→闸门→记忆→手→播报」流程与评测 |
 | 座舱 ↔ 个人记忆显式迁移 | 两库已定分开维护、不互通；需要搬运时走显式复制/导入（如 `seed_cabin.py`），不做自动同步 |

@@ -39,3 +39,13 @@ mem = "auto"
 
 # 执行器（手眼）适配器（decouple-executor-port）：默认 freefall；未来可换 skydive 等适配器
 executor = "freefall"
+
+# 语音会话工作记忆（add-session-working-memory）：进程内最近几轮「任务+成败+动作摘要」，供指代锚定
+#   on  = 开启（默认）：执行前注入 [会话上下文]（「再大一点」「换一个」「刚才那个」能被理解）
+#   off = 关闭
+# 仅本机内存、不落盘；重启即清空；独立于 --mem 长期记忆
+workmem = "on"
+# 保留最近几轮（1~12，默认 5）
+workmem_turns = 5
+# 每轮有效期秒（过期自动丢弃，默认 300）
+workmem_ttl_sec = 300

@@ -1,6 +1,6 @@
 """
 direct voice control bridge — 对着麦克风说话，直接驱动 freefall 执行。
-版本 0.9.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
+版本 0.10.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
 
 耳朵 = Token Plan 实时模型 qwen-audio-3.0-realtime-plus 的云端 ASR (fun-asr)
 手   = freefall + qwen3.8-flash (视觉 + tool call)
@@ -16,6 +16,9 @@ direct voice control bridge — 对着麦克风说话，直接驱动 freefall �
       未命中音频不出本地（--kws off 退回纯文本唤醒门；模型缺失自动降级）
   - 座舱记忆（memory-source-policy）：座舱库自包含（管家层 L1~L3 + 背景底库 L4，本机独立维护不读个人库），
       声纹身份过滤 + 意图/预算控上云；--mem auto|full|off（默认 auto）
+  - 语音会话工作记忆（add-session-working-memory）：进程内保留最近 N 轮「任务+成败+动作摘要」
+      （默认 5 轮 / 300s TTL / ≤600B，不落盘），执行前注入 [会话上下文] 供
+      「再大一点」「换一个」「刚才那个」等指代锚定；--workmem on|off（默认 on）
   - 执行器钩子（decouple-executor-port）：手眼经 executors.py 契约插拔（默认 freefall）
 
 用法：
@@ -36,6 +39,7 @@ import sounddevice as sd
 from vp_gate import load_profile, check as vp_check  # 声纹门（resemblyzer 懒加载，不拖启动）
 from cabin_memory import (build_memory as mem_build, record_task as mem_record_task,
                           try_remember as mem_try_remember)
+from session_memory import WorkingMemory, WORKMEM_TURNS, WORKMEM_TTL_SEC
 from executors import EXECUTORS, get_executor, available as executors_available
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -288,6 +292,14 @@ class Bridge:
         self.kws_pre = deque()     # 未命中时预滚（float32 帧），命中即冲刷上云
         self.kws_pre_frames = 0
         self.kws_stat = {"detected": 0, "flushed": 0, "blocked_sec": 0.0}
+        # 会话工作记忆（add-session-working-memory）：进程内最近几轮任务+动作摘要，默认 on
+        self.last_actions = []    # 当前任务执行器写入的动作摘要（可选契约）
+        if getattr(args, "workmem", "on") != "off":
+            self.workmem = WorkingMemory(
+                max_turns=getattr(args, "workmem_turns", WORKMEM_TURNS),
+                ttl_sec=getattr(args, "workmem_ttl", WORKMEM_TTL_SEC))
+        else:
+            self.workmem = None
 
     def _kws_open(self, now):
         """KWS 放行开窗：执行中（要听停止词）/ 任务后跟进窗口 / 唤醒命中后的拼接窗口。"""
@@ -516,7 +528,7 @@ class Bridge:
                 print("[继续听...]", flush=True)
                 return
         # 执行前召回：座舱库 管家层 L1~L3 + 背景底库 L4（仅主人/显式意图/full），上云前控预算，失败静默
-        task_text = cleaned
+        mem_txt = ""
         if mem_on:
             try:
                 mem_txt, meta = await asyncio.to_thread(mem_build, cleaned, self.args.mem, identity)
@@ -526,11 +538,33 @@ class Bridge:
                 print(f"  [记忆] 命中 {meta['count']} 条({meta['desc']}):", flush=True)
                 for ln in mem_txt.splitlines():
                     print(f"    {ln[:110]}", flush=True)
-                task_text = f"[相关记忆]\n{mem_txt}\n\n[本次任务] {cleaned}"
             else:
                 print(f"  [记忆] 无相关({meta.get('desc', '')})", flush=True)
+        # 会话工作记忆（add-session-working-memory）：最近几轮任务+动作摘要 → 指代锚点
+        # 独立于 --mem 长期记忆；任何异常静默降级为空上下文
+        wm_txt = ""
+        if self.workmem is not None:
+            try:
+                prev_turns = self.workmem.recent()
+                if prev_turns:
+                    wm_txt = self.workmem.build_context()
+                    if wm_txt:
+                        print(f"  [工作记忆] 携带 {len(prev_turns)} 轮会话上下文"
+                              f"（上一句：{prev_turns[-1].text[:30]}）", flush=True)
+            except Exception:
+                wm_txt = ""
+        parts = []
+        if wm_txt:
+            parts.append(wm_txt)
+        if mem_txt:
+            parts.append(f"[相关记忆]\n{mem_txt}")
+        if parts:
+            task_text = "\n\n".join(parts + [f"[本次任务] {cleaned}"])
+        else:
+            task_text = cleaned
         self.busy = True
         self.t0 = time.time()
+        self.last_actions = []
         try:
             if self.args.fake_busy:
                 rc = await self._fake_busy(self.args.fake_busy)
@@ -546,6 +580,15 @@ class Bridge:
             self.proc = None
             while not self.q.empty():
                 self.q.get_nowait()
+            acts = list(getattr(self, "last_actions", None) or [])
+            # 会话工作记忆：记下本轮（话语+成败+耗时+动作摘要），供下一句指代
+            if self.workmem is not None:
+                try:
+                    self.workmem.add(cleaned, rc == 0, elapsed, actions=acts)
+                    print(f"  [工作记忆] 已记本轮（{'成功' if rc == 0 else '失败'}"
+                          f"{'，动作 ' + str(len(acts)) + ' 条' if acts else ''}）", flush=True)
+                except Exception:
+                    pass
             # 执行后自动落档一条 L3 经历（座舱库 episodic；成功/失败都记）
             if mem_on:
                 try:
@@ -622,6 +665,11 @@ class Bridge:
             print(f"[记忆] 档位={self.args.mem}：座舱库 管家 L1~L3 召回+落档 / 背景底库 L4 "
                   f"{'仅显式意图查询' if self.args.mem == 'auto' else '全查'}；"
                   f"非主人零注入（本机独立维护，不读个人库）", flush=True)
+        if getattr(self.args, "workmem", "on") == "off" or self.workmem is None:
+            print("[工作记忆] 已关闭（--workmem off）", flush=True)
+        else:
+            print(f"[工作记忆] 开：最近 {self.workmem.max_turns} 轮 / 有效期 {self.workmem.ttl_sec:.0f}s / "
+                  f"≤600B，仅本机内存不落盘（供「再大一点」「换一个」等指代）", flush=True)
 
     async def _run_text(self):
         """文字输入模式（add-text-input-mode）：打字即「你说的话」。
@@ -984,10 +1032,26 @@ def apply_settings(args, cfg):
     if ex is None:
         ex = cfg.get("executor", "freefall")
     args.executor = str(ex).strip().lower() or "freefall"
+    # 会话工作记忆（add-session-working-memory）：on|off 默认 on；轮数/有效期 CLI > toml > 默认
+    wv = getattr(args, "workmem", None)
+    if wv is None:
+        wv = cfg.get("workmem", "on")
+    args.workmem = "off" if str(wv).strip().lower() in ("off", "false", "0", "no", "关") else "on"
+    if getattr(args, "workmem_turns", None) is None:
+        args.workmem_turns = int(cfg.get("workmem_turns", WORKMEM_TURNS))
+    else:
+        args.workmem_turns = int(args.workmem_turns)
+    if getattr(args, "workmem_ttl", None) is None:
+        args.workmem_ttl = float(cfg.get("workmem_ttl_sec", WORKMEM_TTL_SEC))
+    else:
+        args.workmem_ttl = float(args.workmem_ttl)
+    args.workmem_turns = max(1, min(12, args.workmem_turns))
+    args.workmem_ttl = max(5.0, args.workmem_ttl)
     return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
             "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
             "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi, "mem": args.mem,
-            "executor": args.executor}
+            "executor": args.executor, "workmem": args.workmem,
+            "workmem_turns": args.workmem_turns, "workmem_ttl": args.workmem_ttl}
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1011,6 +1075,10 @@ def main():
                          "full=背景底库也全查；off=关闭（旧 --mem 裸开关等价 auto）")
     ap.add_argument("--executor", default=None,
                     help="执行器/手眼适配(默认 bridge.toml 或 freefall)；后续可换 skydive 等")
+    ap.add_argument("--workmem", choices=("on", "off"), default=None,
+                    help="语音会话工作记忆(默认 bridge.toml 或 on)：注入最近几轮任务+动作摘要，供指代句锚定")
+    ap.add_argument("--workmem-turns", type=int, default=None, help="工作记忆保留轮数(默认 bridge.toml 或 5，范围 1~12)")
+    ap.add_argument("--workmem-ttl", type=float, default=None, help="工作记忆每轮有效期秒(默认 bridge.toml 或 300)")
     ap.add_argument("--stop-instant", action=argparse.BooleanOptionalAction, default=True,
                     help="即时刹车两层判定(默认开)；--no-stop-instant 退回纯句末判定")
     ap.add_argument("--stop-buffer", type=float, default=STOP_BUFFER_SEC,
@@ -1043,6 +1111,7 @@ def main():
               f"唤醒词={'/'.join(eff['wake']) or '关'}({eff['wake_src']}) "
               f"跟进={eff['followup_sec']:.0f}s 拼接={eff['wake_join_sec']:.0f}s "
               f"vad_thr={eff['vad_thr']} kws={eff['kws']} roi={eff['roi']} mem={eff['mem']} "
+              f"workmem={eff['workmem']}({eff['workmem_turns']}轮/{eff['workmem_ttl']:.0f}s) "
               f"executor={eff['executor']} 停止词={eff['stop_words']}个", flush=True)
     try:
         asyncio.run(Bridge(args).run())
