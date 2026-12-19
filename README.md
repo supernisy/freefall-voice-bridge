@@ -10,7 +10,7 @@
 ## 架构
 
 ```
-麦克风 ──► 本地能量 VAD（静音本地拦截，省 60-80% 音频量）
+麦克风 ──► 本地 KWS 唤醒门（sherpa-onnx 拼音关键词，未命中不出本地）──► 本地能量 VAD（静音本地拦截）
        ──► Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
        ──► 车机式闸门（唤醒词 + 跟进窗口 + 停止词 + 执行中过滤，纯文本规则零 token）
        ──► freefall（planner=qwen3.8-flash 视觉+toolcall，decider=local 规则零 token）
@@ -53,7 +53,19 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 | 自言自语 | 任务期间说的闲话 | 自动过滤不执行（`[过滤]` 标记） |
 
 `VOICE-DRY.bat` 只打印会做什么不动鼠标；参数：`--wake`（换唤醒词，逗号分隔多个：`电脑,小助手`）、`--mem`（开记忆）、
-`--followup-sec`（跟进窗口）、`--stop-words`（停止词表）、`--vad-thr`（静音阈值）、`--no-vad`（关 VAD 调试）、`--wav x.wav`（离线测试）。
+`--followup-sec`（跟进窗口）、`--stop-words`（停止词表）、`--vad-thr`（静音阈值）、`--no-vad`（关 VAD 调试）、`--wav x.wav`（离线测试）、
+`--kws on|off`（本地 KWS 唤醒门，默认 on；off 退回纯文本唤醒门）、`--kws-thr`（命中阈值，越大越严）、`--wav-mic`（离线模拟麦克风走 KWS+VAD 全链路）。
+
+### 本地 KWS 唤醒门（唤醒词音频不出本地）
+
+默认开启：唤醒词在本地音频层检测（`kws_gate.py`，sherpa-onnx KeywordSpotter，中文拼音单元），没喊唤醒词的闲聊/电视声/旁人说话直接本地拦截，ASR 零消耗；命中后连同 2 秒预滚（含唤醒词本身）一起上云，文本唤醒门照常二次判定。换唤醒词沿用 `wake`（`bridge.toml` 或 `--wake`），任意中文词自动转拼音（`pypinyin`），拆不出的词退回文本门。
+
+```bash
+python get_kws_model.py   # 首次：下载模型（约 32MB → models/，已 gitignore）
+pip install sherpa-onnx pypinyin   # 装进 .venv312
+```
+
+降级：`--kws off`（或 `bridge.toml` 写 `kws = "off"`）退回纯文本唤醒门；模型/依赖缺失自动降级并打印提示，不阻断启动。收尾 `[KWS统计]` 单列本地拦截时长（与 VAD 拦截分开计）。
 
 ### 配置化（bridge.toml）
 
@@ -64,6 +76,8 @@ wake = ["电脑", "小助手"]   # 唤醒词表：任一词句首命中即唤醒
 followup_sec = 25          # 跟进窗口
 wake_join_sec = 10         # 唤醒词挂起拼接窗口
 vad_thr = 0.010            # VAD 静音阈值
+kws = "on"                 # 本地 KWS 唤醒门（off=退回纯文本唤醒门）
+kws_thr = 0.25             # KWS 命中阈值（越大越严）
 # stop_words = [...]       # 可选：覆盖内置停止词表
 ```
 

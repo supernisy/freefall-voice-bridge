@@ -1,6 +1,6 @@
 """
 direct voice control bridge — 对着麦克风说话，直接驱动 freefall 执行。
-版本 0.2.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
+版本 0.5.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
 
 耳朵 = Token Plan 实时模型 qwen-audio-3.0-realtime-plus 的云端 ASR (fun-asr)
 手   = freefall + qwen3.8-flash (视觉 + tool call)
@@ -12,6 +12,8 @@ direct voice control bridge — 对着麦克风说话，直接驱动 freefall �
       层1 正则快路：执行中 delta 流检出句首「停/停止/stop」→ 400ms 缓冲，静默即刹(<1s)
       层2 语义慢路：含停字的歧义句 → flash 结构化判定 {STOP|CONTINUE}，停顿停字不抢刹
   - `--no-stop-instant` 退回纯句末判定
+  - 本地 KWS 唤醒门（add-local-kws-wake）：唤醒词在本地音频层检测（sherpa-onnx），
+      未命中音频不出本地（--kws off 退回纯文本唤醒门；模型缺失自动降级）
 
 用法：
   python voice_bridge.py                    # 真麦克风，真执行 (--live)
@@ -191,8 +193,10 @@ def wav_pcm(path):
 
 # ---- 省 token：本地能量 VAD 门（车机式"本地听、云端只为有效语音付费"）----
 VAD_THR = 0.010          # RMS 阈值：低于视为静音，不向云端推帧（实测说话 RMS ~0.1+，静音 ~0.002）
-VAD_RELEASE = 0.6        # 连续静音这么久才停推（防词间停顿截断）
+VAD_RELEASE = 0.85       # 连续静音这么久才停推（防词间停顿截断；须 > 云端 server_vad silence 700ms，否则 completed 不来、末字被截）
 VAD_PREROLL = 0.3        # 触发前预推这么久的历史音频（防吞句首字）
+# ---- 本地 KWS 唤醒门（sherpa-onnx KeywordSpotter）：命中后冲刷预滚，含唤醒词本身一起上云 ----
+KWS_PREROLL_SEC = 2.0    # 未命中时本地保留的预滚时长（覆盖唤醒词 + 可能的语气词前缀）
 
 # ---- LMR 记忆接入（letme-remember，本地语义记忆库：执行前召回、执行后落档）----
 MEM_PY = "C:/letme-remember/mem.py"
@@ -356,7 +360,8 @@ class Bridge:
         self.busy = False
         self.loop = None
         self.proc = None          # 当前执行的 freefall 子进程（停止词刹车用）
-        self.last_end = time.time() - FOLLOWUP_SEC  # 启动后立即算跟进窗口，方便连续试
+        self.started_at = time.time()
+        self.last_end = self.started_at - FOLLOWUP_SEC  # 启动后立即算跟进窗口，方便连续试
         self.t0 = None            # 当前任务开始时间
         self.pending_wake = None  # 唤醒词单独成句的挂起时刻（拼接窗口用）
         self.tainted = False      # 本句是否开始于任务执行期间（执行中听到的话不执行）
@@ -375,11 +380,73 @@ class Bridge:
         self.preroll_frames = 0
         self.pushed_sec = 0.0     # 统计：实际推上云的音频秒数
         self.skipped_sec = 0.0    # 统计：本地拦截未推的秒数
+        # 本地 KWS 唤醒门（add-local-kws-wake）
+        self.kws = None           # KwsGate 实例（run 时加载）
+        self.kws_active = False
+        self.kws_why = ""
+        self.kws_join_until = 0.0  # 命中后本地拼接窗口截止（期间音频经 VAD 正常上云）
+        self.kws_pre = deque()     # 未命中时预滚（float32 帧），命中即冲刷上云
+        self.kws_pre_frames = 0
+        self.kws_stat = {"detected": 0, "flushed": 0, "blocked_sec": 0.0}
+
+    def _kws_open(self, now):
+        """KWS 放行开窗：执行中（要听停止词）/ 任务后跟进窗口 / 唤醒命中后的拼接窗口。"""
+        if self.busy:
+            return True
+        if self.last_end >= self.started_at and now - self.last_end <= FOLLOWUP_SEC:
+            return True
+        return now <= self.kws_join_until
+
+    def _kws_flush(self, mono, now, frames, hits):
+        """KWS 命中：冲刷预滚（含唤醒词本身，ASR 文本才有句首唤醒词）+ 当前帧上云。
+        同时进入 speaking，后续帧交 VAD 正常推到静音释放。"""
+        pre = list(self.kws_pre)
+        self.kws_pre.clear()
+        self.kws_pre_frames = 0
+        self.kws_stat["flushed"] += 1
+        print(f"\n  [KWS] 本地命中「{'/'.join(hits)}」→ 开推（预滚 {sum(len(m) for m in pre)/SR:.2f}s 含唤醒词）",
+              flush=True)
+        self.speaking = True
+        self.last_loud = now
+        utt = []
+        for m in pre:
+            self.loop.call_soon_threadsafe(self.q.put_nowait, (m * 32767).astype("<i2").tobytes())
+            self.pushed_sec += len(m) / SR
+            utt.append(m)
+        self.loop.call_soon_threadsafe(self.q.put_nowait, (mono * 32767).astype("<i2").tobytes())
+        self.pushed_sec += frames / SR
+        utt.append(mono)
+        self.cur_utt = utt[-max(1, int(SR * 10 / max(frames, 1))):]  # 声纹旁路封顶 10s
+        self.cur_utt_ready = False
 
     def mic_cb(self, indata, frames, t, status):
-        """本地能量 VAD：静音不推帧（省 token），检测到说话才推（带预滚防吞字）。
+        """本地 KWS + 能量 VAD 双门：KWS 未命中音频不出本地；命中才开推（含预滚）。
+        VAD 静音不推帧（省 token），检测到说话才推（带预滚防吞字）。
         执行中也生效——停止词依然听得见。--no-vad 时退回全推。"""
         mono = indata.reshape(-1)
+        now = time.time()
+        if self.kws_active:
+            hits = self.kws.accept(mono)
+            open_ = self._kws_open(now)
+            if hits:
+                self.kws_stat["detected"] += 1
+                self.kws_join_until = now + WAKE_JOIN_SEC
+                if not open_:
+                    self._kws_flush(mono, now, frames, hits)
+                    return
+                # 已开窗（执行中/跟进/拼接）：不重复冲刷，走下面 VAD 正常推帧
+            elif not open_:
+                # 本地拦截：只进预滚缓冲（命中时连同唤醒词一起上云），单独计 KWS 拦截量
+                self.kws_pre.append(mono.copy())
+                self.kws_pre_frames += frames
+                while self.kws_pre_frames > int(SR * KWS_PREROLL_SEC):
+                    dropped = self.kws_pre.popleft()
+                    self.kws_pre_frames -= len(dropped)
+                self.kws_stat["blocked_sec"] += frames / SR
+                return
+            if open_:
+                self.kws_pre.clear()
+                self.kws_pre_frames = 0
         if self.args.no_vad:
             pcm = (mono * 32767).astype("<i2").tobytes()
             self.pushed_sec += frames / SR
@@ -400,7 +467,8 @@ class Bridge:
                 self.speaking = False
                 self.preroll.clear()
                 self.cur_utt_ready = len(self.cur_utt) >= int(SR * 0.5)
-                print(f"  [VAD] 静音停推（本次推 {self.pushed_sec:.1f}s / 本地拦截 {self.skipped_sec:.1f}s）", flush=True)
+                extra = f" / KWS拦截 {self.kws_stat['blocked_sec']:.1f}s" if self.kws_active else ""
+                print(f"  [VAD] 静音停推（本次推 {self.pushed_sec:.1f}s / 本地拦截 {self.skipped_sec:.1f}s{extra}）", flush=True)
         else:
             self.preroll.append(pcm)
             self.preroll_frames += frames
@@ -448,6 +516,28 @@ class Bridge:
         except Exception as e:
             import traceback
             print(f"[WAV feeder 异常] {type(e).__name__}: {e}\n{traceback.format_exc()}", flush=True)
+
+    async def _feed_wav_mic(self, files):
+        """离线模拟麦克风：wav 按实时节奏逐 80ms 帧走 mic_cb（KWS+VAD 全链路），
+        验证「未唤醒音频不出本地、命中才推流」。结束后标记 _wav_done_t 供收尾退出。"""
+        try:
+            for f in files:
+                pcm = wav_pcm(f)
+                a = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+                print(f"[WAV-MIC] {os.path.basename(f)} {len(a)/SR:.1f}s 经本地 KWS/VAD 门实时送入", flush=True)
+                tail = np.zeros(int(SR * 0.5), dtype=np.float32)  # 尾部静音：让 VAD 释放并把静音推满云端 server_vad 判定窗
+                for buf in (a, tail):
+                    for j in range(0, len(buf), CHUNK):
+                        chunk = buf[j:j+CHUNK]
+                        if len(chunk) < CHUNK:
+                            chunk = np.pad(chunk, (0, CHUNK - len(chunk)))
+                        self.mic_cb(chunk.reshape(-1, 1), CHUNK, None, None)
+                        await asyncio.sleep(CHUNK / SR)
+                await asyncio.sleep(0.2)
+            self._wav_done_t = time.time()
+            print("[WAV-MIC] 全部送入完成", flush=True)
+        except Exception as e:
+            print(f"[WAV-MIC feeder 异常] {type(e).__name__}: {e}\n{traceback.format_exc()}", flush=True)
 
     async def pump(self, ws):
         while True:
@@ -637,6 +727,21 @@ class Bridge:
                       f"(注册于 {self.vp_prof.get('enrolled_at')}; --no-vp 关闭)", flush=True)
         # LMR 记忆服务：默认关闭；--mem 显式开启时才拉起
         mem_online = mem_serve_ensure() if self.args.mem else False
+        # 本地 KWS 唤醒门（add-local-kws-wake）：唤醒词音频本地检测命中才推流上云
+        wakes0 = _wake_list(self.args.wake)
+        self.kws_active = False
+        self.kws = None
+        if self.args.kws != "off" and wakes0 and (not self.args.wav or self.args.wav_mic):
+            try:
+                from kws_gate import KwsGate
+                g = KwsGate(wakes0, model_dir=self.args.kws_model,
+                            threshold=self.args.kws_thr, score=self.args.kws_score)
+                if g.ok:
+                    self.kws, self.kws_active = g, True
+                else:
+                    self.kws_why = g.why
+            except Exception as e:
+                self.kws_why = f"{type(e).__name__}: {e}"
         async with websockets.connect(
             URL, additional_headers={"Authorization": f"Bearer {KEY}"},
             open_timeout=15, ping_interval=None, max_size=2**22,
@@ -657,6 +762,16 @@ class Bridge:
             wake_disp = "、".join(wakes) or '(关闭)'
             print(f"[实时语音已连接] model={MODEL} asr=fun-asr(cloud) mode={mode}", flush=True)
             print(f"[唤醒门] 喊「{wake_disp}」或任务后{FOLLOWUP_SEC}秒内跟进；执行中喊「停/停止」即时刹车(<1s)", flush=True)
+            if self.kws_active:
+                print(f"[KWS] 本地唤醒已开（{self.kws.why}；未命中音频不出本地，预滚 {KWS_PREROLL_SEC:.1f}s 含唤醒词）", flush=True)
+            elif self.args.kws == "off":
+                print("[KWS] 已关闭（--kws off），退回纯文本唤醒门（全部语音经 VAD 上云转写）", flush=True)
+            elif not wakes0:
+                print("[KWS] 未启用（唤醒门已关闭，无唤醒词可检）", flush=True)
+            elif self.args.wav and not self.args.wav_mic:
+                print("[KWS] 未启用（离线 wav 直喂模式；加 --wav-mic 可测本地门）", flush=True)
+            elif getattr(self, "kws_why", ""):
+                print(f"[KWS] 不可用（{self.kws_why}）→ 降级纯文本唤醒门", flush=True)
             if not self.args.stop_instant:
                 print("[刹车] 即时刹车已关闭(--no-stop-instant)，退回句末判定", flush=True)
             if not self.args.mem:
@@ -673,7 +788,11 @@ class Bridge:
                 # 分段接力喂入：--wav 先喂并等它触发任务(busy)，再喂 --wav2 —— 才能离线
                 # 复现「执行中说话」的场景（一次性喂入时事件全在 busy 置位前涌到，测不了快路）
                 files = [self.args.wav] + ([self.args.wav2] if self.args.wav2 else [])
-                feeder_task = asyncio.create_task(self._feed_wavs(ws, files))
+                if self.args.wav_mic:
+                    pump_task = asyncio.create_task(self.pump(ws))
+                    feeder_task = asyncio.create_task(self._feed_wav_mic(files))
+                else:
+                    feeder_task = asyncio.create_task(self._feed_wavs(ws, files))
                 deadline = None
             else:
                 print("[麦克风已开] 说话即可；Ctrl+C 退出。", flush=True)
@@ -844,6 +963,10 @@ class Bridge:
                 v = self.vp_stat
                 if v["checked"]:
                     print(f"[声纹统计] 判定 {v['checked']} 次 → 拦截 {v['blocked']} 次", flush=True)
+                k = self.kws_stat
+                if self.kws_active:
+                    print(f"[KWS统计] 本地命中 {k['detected']} 次 → 开推 {k['flushed']} 次 | "
+                          f"本地拦截未上云 {k['blocked_sec']:.1f}s（VAD 拦截另计 {self.skipped_sec:.1f}s）", flush=True)
 
 def load_bridge_config(path=None):
     """读 bridge.toml（项目目录，可选）。返回 (cfg_dict, path_or_None)。
@@ -893,8 +1016,19 @@ def apply_settings(args, cfg):
     elif "vad_thr" in cfg:
         VAD_THR = float(cfg["vad_thr"])
     args.vad_thr = VAD_THR
+    # 本地 KWS 唤醒门（getattr 兼容旧测试桩/旧调用方缺字段）
+    if getattr(args, "kws", None) is None:
+        kv = str(cfg.get("kws", "on")).strip().lower()
+        args.kws = "off" if kv in ("off", "false", "0", "no", "关") else "on"
+    if getattr(args, "kws_thr", None) is None:
+        args.kws_thr = float(cfg.get("kws_thr", 0.25))
+    if getattr(args, "kws_score", None) is None:
+        args.kws_score = float(cfg.get("kws_score", 1.0))
+    if not hasattr(args, "kws_model"):
+        args.kws_model = None
     return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
-            "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS)}
+            "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
+            "kws": args.kws, "kws_thr": args.kws_thr}
 
 def main():
     ap = argparse.ArgumentParser()
@@ -918,6 +1052,13 @@ def main():
     ap.add_argument("--fake-busy", type=int, default=0, metavar="N",
                     help="测试模式：用假任务占位 N 秒（不跑 freefall，供即时刹车离线验证）")
     ap.add_argument("--wav2", help="第二段 WAV：第一段触发任务进入 busy 后才喂入（模拟执行中说话）")
+    ap.add_argument("--wav-mic", action="store_true",
+                    help="离线模拟麦克风：--wav 按实时节奏逐帧走 mic_cb（KWS+VAD 本地门全链路）")
+    ap.add_argument("--kws", choices=("on", "off"), default=None,
+                    help="本地 KWS 唤醒门(默认 bridge.toml 或 on)：唤醒词本地命中才推流；off 退回纯文本唤醒门")
+    ap.add_argument("--kws-thr", type=float, default=None, help="KWS 命中阈值(默认 bridge.toml 或 0.25，越大越严)")
+    ap.add_argument("--kws-score", type=float, default=None, help="KWS 关键词加权(默认 bridge.toml 或 1.0)")
+    ap.add_argument("--kws-model", default=None, help="KWS 模型目录(默认自动找 models/ 下的 kws 模型)")
     ap.add_argument("--no-log", action="store_true", help="关闭会话日志落盘")
     ap.add_argument("--log-dir", default=os.path.join(HERE, "logs"), help="会话日志目录(默认 ./logs)")
     args = ap.parse_args()
@@ -931,7 +1072,7 @@ def main():
         print(f"[配置] 来源={'bridge.toml' if cfg_path else '默认(无 bridge.toml)'} | "
               f"唤醒词={'/'.join(eff['wake']) or '关'}({eff['wake_src']}) "
               f"跟进={eff['followup_sec']:.0f}s 拼接={eff['wake_join_sec']:.0f}s "
-              f"vad_thr={eff['vad_thr']} 停止词={eff['stop_words']}个", flush=True)
+              f"vad_thr={eff['vad_thr']} kws={eff['kws']} 停止词={eff['stop_words']}个", flush=True)
     try:
         asyncio.run(Bridge(args).run())
         print("[退出] 会话正常结束")

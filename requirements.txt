@@ -14,3 +14,7 @@ scipy
 matplotlib
 edge-tts   # 测试语料合成（可选）
 soundfile  # 测试语料处理（可选）
+
+# 可选：本地 KWS 唤醒门（--kws on，默认开；不装/缺模型自动降级纯文本唤醒门）
+sherpa-onnx   # ONNX 本地推理（KeywordSpotter）
+pypinyin      # 中文唤醒词 → 带调拼音 → 声母/韵母单元

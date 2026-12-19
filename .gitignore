@@ -21,3 +21,10 @@ test*.log
 
 # torch 等大 wheel 本地安装包
 *.whl
+
+# KWS 模型（32MB，python get_kws_model.py 下载）与测试语料（python make_kws_wavs.py 生成）
+models/
+kws_*.wav
+kws_*.mp3
+
+kws*_result.txt
