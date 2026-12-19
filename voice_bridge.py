@@ -554,6 +554,11 @@ class Bridge:
         env["OPENAI_COMPATIBLE_API_KEY"] = KEY
         env["FREEFALL_OPENAI_COMPATIBLE_BASE_URL"] = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
         env["PYTHONUNBUFFERED"] = "1"
+        # ROI 裁剪补丁：PYTHONPATH 注入 roi_hook/sitecustomize.py（不改上游源码），FREEFALL_ROI=on|off
+        hook = os.path.join(HERE, "roi_hook")
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = hook + (os.pathsep + prev_pp if prev_pp else "")
+        env["FREEFALL_ROI"] = self.args.roi
         cmd = [FREEFFALL_PY, "-m", "freefall", "run",
                "--provider", "openai-compatible:qwen3.8-flash",
                "--decider", "local", "--text", text, "--max-turns", "8"]
@@ -571,7 +576,7 @@ class Bridge:
             # gate 行只在被拒时展示（allow 太刷屏），其余关键行实时滚动
             if "gate:" in clean and not any(k in clean for k in ("deny", "refus", "blocked")):
                 continue
-            if any(k in clean for k in ("task:", "cmd ", "result:", "turn ", "error", "Error")):
+            if any(k in clean for k in ("task:", "cmd ", "result:", "turn ", "error", "Error", "ROI")):
                 print("  " + clean[:175], flush=True)
         rc = p.wait(timeout=180)
         self.proc = None
@@ -1026,9 +1031,13 @@ def apply_settings(args, cfg):
         args.kws_score = float(cfg.get("kws_score", 1.0))
     if not hasattr(args, "kws_model"):
         args.kws_model = None
+    # ROI 裁剪送视觉（add-roi-crop-vision）：inspect 区域 → 下一轮 ROI 截图 + 320 缩略图
+    if getattr(args, "roi", None) is None:
+        rv = str(cfg.get("roi", "on")).strip().lower()
+        args.roi = "off" if rv in ("off", "false", "0", "no", "关") else "on"
     return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
             "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
-            "kws": args.kws, "kws_thr": args.kws_thr}
+            "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi}
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1059,6 +1068,8 @@ def main():
     ap.add_argument("--kws-thr", type=float, default=None, help="KWS 命中阈值(默认 bridge.toml 或 0.25，越大越严)")
     ap.add_argument("--kws-score", type=float, default=None, help="KWS 关键词加权(默认 bridge.toml 或 1.0)")
     ap.add_argument("--kws-model", default=None, help="KWS 模型目录(默认自动找 models/ 下的 kws 模型)")
+    ap.add_argument("--roi", choices=("on", "off"), default=None,
+                    help="ROI 裁剪送视觉(默认 bridge.toml 或 on)：inspect 区域 → 下一轮裁 ROI + 320 缩略图省 vision token")
     ap.add_argument("--no-log", action="store_true", help="关闭会话日志落盘")
     ap.add_argument("--log-dir", default=os.path.join(HERE, "logs"), help="会话日志目录(默认 ./logs)")
     args = ap.parse_args()
@@ -1072,7 +1083,7 @@ def main():
         print(f"[配置] 来源={'bridge.toml' if cfg_path else '默认(无 bridge.toml)'} | "
               f"唤醒词={'/'.join(eff['wake']) or '关'}({eff['wake_src']}) "
               f"跟进={eff['followup_sec']:.0f}s 拼接={eff['wake_join_sec']:.0f}s "
-              f"vad_thr={eff['vad_thr']} kws={eff['kws']} 停止词={eff['stop_words']}个", flush=True)
+              f"vad_thr={eff['vad_thr']} kws={eff['kws']} roi={eff['roi']} 停止词={eff['stop_words']}个", flush=True)
     try:
         asyncio.run(Bridge(args).run())
         print("[退出] 会话正常结束")

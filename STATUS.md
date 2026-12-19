@@ -21,10 +21,10 @@
 | 2 | `add-voiceprint-gate` | 本地声纹门：只听主人的，非主人指令丢弃。**已实现+离线双音色验证 ✅（分离度 0.32）；待用户 `python vp_gate.py enroll` 注册后真人复核** | voice-gate | — | 8/9（剩真人实测） |
 | 3 | `multi-wake-config` | 多唤醒词 + bridge.toml 配置化。**已实现+验证 ✅（32/32 单测 + 端到端挂起拼接 + 回归 PASS），附带修流式 delta 抖动抢跑 bug** | voice-gate | — | 8/8 |
 | 4 | `add-local-kws-wake` | 本地 KWS 唤醒（sherpa-onnx 拼音关键词）：唤醒词音频不出本地，未命中全拦。**已实现+离线验证 ✅（30min 负样本误唤醒 0、本地拦截 100%、6 场景端到端 + 30/30 单测）；待真麦克风日常复核** | audio-ingestion | — | 7/7 |
-| 5 | `add-roi-crop-vision` | inspect ROI 裁剪省 vision token（长任务收益最大） | task-execution | 无，独立 | 0/5 |
+| 5 | `add-roi-crop-vision` | inspect ROI 裁剪省 vision token（虚拟子显示区域 + 320 缩略图 + 2 轮未命中回退）。**已实现+实测 ✅（图像 token -66.2%，5 轮总输入 -14.6%，成功率不变，默认开；21/21 单测）** | task-execution | — | 5/5 |
 | 6 | `add-test-run-logs` | 测试过程日志留存：每次会话自动落盘完整决策链，**已实现+验证 ✅**（tee 双写、留 100 个、--no-log 可关） | run-logging | — | 5/5 |
 
-> #1 #2 #3 #4 #6 完成后走 `openspec archive` 归档（#1/#4 真麦克风复核、#2 真人注册声纹后）。下一个建议：**⑤add-roi-crop-vision**（inspect ROI 裁剪省 vision token）。
+> #1~#6 全部实现完成，待 #1/#4 真麦克风日常复核、#2 真人注册声纹后一起走 `openspec archive` 归档。剩余：`memory-source-policy`（挂起，等用户拍板记忆注入口径）。
 
 ## ⏸️ 挂起（等用户决策）
 

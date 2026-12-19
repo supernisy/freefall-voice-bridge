@@ -6,6 +6,7 @@
 ## [Unreleased]
 
 ### Added
+- **ROI 裁剪送视觉**（`add-roi-crop-vision`，v0.6.0）：planner 上轮 `inspect` 框定的区域变成下一轮的「虚拟子显示屏」——抓该区域原生像素按全屏同密度缩放（长边封顶 1280 不放大），帧几何改写为子区域，坐标/点击/高亮 Mapping 原生按 ROI 工作，ROI 内可嵌套 inspect；另附 320 宽全屏缩略图（文本说明图序与坐标空间）+ 保留 freefall 自身 inspect 放大图；连续 2 轮未命中（无动作/重复被跳过/回复找不到）自动回退全屏；区域占全屏 >60% 或过小不启用；`--roi on|off` / `bridge.toml roi`（默认 **on**，实测图像 token -66.2%、5 轮任务总输入 -14.6%、成功率不变）。实现为 `roi_hook/`（sitecustomize 运行时注入 freefall 子进程，上游源码零改动）；`probe_roi_tokens.py` 图像 token 量测、`test_roi.py` 21/21
 - **本地 KWS 唤醒门**（`add-local-kws-wake`，v0.5.0）：唤醒词在本地音频层检测（sherpa-onnx KeywordSpotter，拼音单元 `d iàn n ǎo @电脑`，Apache-2.0 无 key，36× 实时），未命中音频完全不上云（单独计 `[KWS统计]` 拦截量，与 VAD 分开）；命中后冲刷 2.0s 预滚（含唤醒词本身）再推流，文本唤醒门照常二次判定；放行开窗=执行中（听停止词）/ 任务后跟进 / 命中后拼接窗口；`--kws off` 或模型缺失自动降级回纯文本唤醒门；`bridge.toml` 新增 `kws/kws_thr/kws_score`；`get_kws_model.py` 下载模型（GitHub+镜像回退），`pypinyin` 转拼音；`--wav-mic` 离线模拟麦克风全链路测试。离线实测：唤醒词 4/4 命中、负样本 3/3 拦截、30 分钟负样本误唤醒 0 次/拦截 100%
 - **停止词即时刹车两层判定**（`add-immediate-stop-brake`）：层 1 正则快路——执行中 delta 流检出句首「停/停止/stop」进入 400ms 缓冲，静默即刹（<1s，对照旧 1-3s）；层 2 语义慢路——含停字的歧义句由 qwen3.8-flash 结构化判定 {STOP|CONTINUE}，超时回退精确匹配；`--no-stop-instant` 保底；刹车统计汇总行
 - **会话日志留存**（`add-test-run-logs`）：每次会话 tee 双写落盘 `logs/run-<时间戳>.log`，完整决策链（闸门判定/ASR 原文/执行轮次/刹车/层 2 判定）事后可回放；保留最近 100 个自动清理；`--no-log`/`--log-dir` 可调
@@ -22,7 +23,6 @@
 - wav 模式句边界丢失：speech_started/stopped 边界事件全模式启用；completed 后新 delta 视为新句
 
 ### Planned（已立项提案，进度见 STATUS.md）
-- `add-roi-crop-vision`：inspect ROI 裁剪省 vision token
 - `memory-source-policy`（挂起，等决策）：记忆来源区分与 memory-bridge 开放口径
 
 ## [0.1.0] - 2026-12-18

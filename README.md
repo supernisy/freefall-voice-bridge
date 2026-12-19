@@ -14,7 +14,7 @@
        ──► Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
        ──► 车机式闸门（唤醒词 + 跟进窗口 + 停止词 + 执行中过滤，纯文本规则零 token）
        ──► freefall（planner=qwen3.8-flash 视觉+toolcall，decider=local 规则零 token）
-            └─ 截图固定 1280x800 档 + 变化门控（屏幕没变不截）
+            └─ 截图固定 1280 长边档 + 变化门控（屏幕没变不截）+ ROI 裁剪（inspect 过哪块下轮只送哪块 + 320 缩略图）
        ──► （可选 --mem）letme-remember 本地语义记忆：执行前召回注入、执行后落档
 ```
 
@@ -54,7 +54,8 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 
 `VOICE-DRY.bat` 只打印会做什么不动鼠标；参数：`--wake`（换唤醒词，逗号分隔多个：`电脑,小助手`）、`--mem`（开记忆）、
 `--followup-sec`（跟进窗口）、`--stop-words`（停止词表）、`--vad-thr`（静音阈值）、`--no-vad`（关 VAD 调试）、`--wav x.wav`（离线测试）、
-`--kws on|off`（本地 KWS 唤醒门，默认 on；off 退回纯文本唤醒门）、`--kws-thr`（命中阈值，越大越严）、`--wav-mic`（离线模拟麦克风走 KWS+VAD 全链路）。
+`--kws on|off`（本地 KWS 唤醒门，默认 on；off 退回纯文本唤醒门）、`--kws-thr`（命中阈值，越大越严）、`--wav-mic`（离线模拟麦克风走 KWS+VAD 全链路）、
+`--roi on|off`（ROI 裁剪送视觉，默认 on）。
 
 ### 本地 KWS 唤醒门（唤醒词音频不出本地）
 
@@ -78,10 +79,17 @@ wake_join_sec = 10         # 唤醒词挂起拼接窗口
 vad_thr = 0.010            # VAD 静音阈值
 kws = "on"                 # 本地 KWS 唤醒门（off=退回纯文本唤醒门）
 kws_thr = 0.25             # KWS 命中阈值（越大越严）
+roi = "on"                 # ROI 裁剪送视觉（off=每轮全屏）
 # stop_words = [...]       # 可选：覆盖内置停止词表
 ```
 
 优先级：**命令行参数 > bridge.toml > 内置默认**；无文件时行为与默认完全一致。启动日志 `[配置]` 行显示生效值。
+
+### ROI 裁剪送视觉（长任务省 vision token）
+
+planner 一旦用 `inspect X Y W H` 放大某块区域，下一轮起截图只裁这块区域送模型（与全屏同像素密度、长边封顶 1280 不放大），并附一张 320 宽全屏缩略图仅作定位；ROI 内还能继续 `inspect` 嵌套放大；连续 2 轮未命中（无动作 / 重复动作被跳过 / 回复说找不到）自动回退全屏；inspect 区域占全屏 > 60% 或过小不启用。实测图像 token 降 66%（600x400+缩略图：≈882→298），ROI 内嵌套 300x200 降 84%，5 轮任务总输入降 14.6%，成功率不变。
+
+实现为 `roi_hook/`（`sitecustomize.py` 运行时注入 freefall 子进程，**不改上游源码**）；`--roi off` 或 `bridge.toml roi = "off"` 关闭（关闭时 `[ROI] mode=off` 仍打印用量基线）；`python probe_roi_tokens.py` 可复测图像 token。
 
 ### 声纹门（只听主人的）
 

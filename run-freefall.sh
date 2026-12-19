@@ -17,6 +17,11 @@ DECIDER="${FREEFALL_DECIDER:-local}"
 export OPENAI_COMPATIBLE_API_KEY="${TOKEN_PLAN_API_KEY:?请先设置 TOKEN_PLAN_API_KEY 环境变量}"
 export FREEFALL_OPENAI_COMPATIBLE_BASE_URL="${FREEFALL_BASE_URL:-https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1}"
 
+# ROI 裁剪补丁（可选）：FREEFALL_ROI=on|off 时经 PYTHONPATH 注入 roi_hook（不改上游源码）
+if [ -n "${FREEFALL_ROI:-}" ]; then
+  export PYTHONPATH="$ROOT/roi_hook"
+fi
+
 MODE_FLAG="--dry-run"
 [ "$MODE" = "live" ] && MODE_FLAG="--live --yes-live"
 

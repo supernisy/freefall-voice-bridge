@@ -25,3 +25,8 @@ kws = "on"
 kws_thr = 0.25
 # 关键词加权：越大越易命中；默认 1.0
 kws_score = 1.0
+
+# ROI 裁剪送视觉（add-roi-crop-vision）：planner 上轮 inspect 过的区域 → 下一轮只裁这块送模型（同像素密度）
+#   on  = 开启（默认；实测图像 token -66%，任务成功率不变，连续 2 轮未命中自动回退全屏）
+#   off = 关闭（每轮全屏 1280 长边）
+roi = "on"
