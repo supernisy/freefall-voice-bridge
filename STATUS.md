@@ -14,6 +14,7 @@
 | `capture-config` | 截图档位 1280x800（freefall.toml 钉住，JPEG q70，fps 4） | ✅ 已交付 |
 | `input-layer` | 输入层 ASR 通道契约（`asr_providers.py`）：`dashscope` 云端实时 / `local` 本地 SenseVoice 离线（无 key）；规划模型/网关可切换（新 AI 接入只改配置） | ✅ 已交付 |
 | `harness-orchestration` | Harness 编排（v0.13.0，`harness.py`）：每句分段打点「耳朵→闸门→声纹→记忆→执行→播报→落档」；`[编排]`/`[编排汇总]` + JSONL trace；可插拔播报出口（console/off）；`eval_harness.py` 离线评测 | ✅ 已交付 |
+| `tts-announcer` | 真实 TTS 播报（v0.14.0，`tts_providers.py` + `--announce tts`）：提供方契约/注册表（edge 在线神经语音 / sapi Windows 离线语音，auto 自动降级、缓存、失败仅文字）；播报期间+0.7s 尾巴静默耳朵防回声；`register_announcer` 自定义出口 | ✅ 已交付 |
 
 ## 📋 待办需求（进度实时更新）
 
@@ -32,14 +33,16 @@
 | 11 | `split-input-layer` | 输入层细分 + 新 AI 接入（v0.11.0）：`asr_providers.py` `AsrChannel` 契约——`dashscope` 云端实时（可换 `--realtime-model`/`--stt-model`）与 `local` 本地 SenseVoice-Small 离线（CPU 无 key，增量复解滚字，缺失自动回退）；`voice_bridge` 主循环只认归一化事件；规划模型/网关/key 环境变量可切换（`--planner-model`/`--planner-base-url`/`--planner-key-env`，接新 AI 只改配置）。**已实现+验证 ✅（53/53 单测 + 无 key 本地 ASR 端到端 + 真 planner dry-run + dashscope 回归 PASS；已归档）** | input-layer | — | 6/6 |
 | 12 | `add-skydive-executor-adapter` | skydive 升级适配器（v0.12.0）：`SkydiveExecutor` 注册（能力 `stdout.events/jsonl.events/actions.digest/dry_run`）；`skydive_cmd` 命令模板（`{text}` 占位/自动追加/dry-run）可配；JSONL 与文本前缀事件解析、动作摘要写 `bridge.last_actions`；环境透传 `SKYDIVE_API_KEY/SKYDIVE_BASE_URL`；子进程挂 `bridge.proc` 供刹车；未安装安全返回 127 + 指引。**已实现+验证 ✅（44/44 单测 + 假 skydive 子进程 + 文字座舱换手端到端；已归档）** | task-execution | — | 5/5 |
 | 13 | `add-harness-orchestration` | Harness 编排优化（v0.13.0）：`harness.py` 分段打点/状态/备注（耳朵→闸门→声纹→记忆→执行→播报→落档），`[编排]` 每轮一行 + `[编排汇总]`（avg/p95）+ JSONL trace；可插拔播报出口 console/off；`eval_harness.py` 离线评测 4 用例。**已实现+验证 ✅（89/89 单测 + 评测 4/4 + 既有单测与回归全过；已归档）** | harness-orchestration | — | 5/5 |
+| 14 | `add-tts-announcer` | 播报接真实 TTS（v0.14.0）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + LRU 缓存 + 失败兜底）；`TtsAnnouncer`（`--announce tts`，保留 `[播报]` 文本 + 真出声）；`--tts-provider`/`--tts-voice`/`--tts-rate` + toml；播报期间耳朵静音防回声；`register_announcer` 自定义出口。**已实现+验证 ✅（41/41 单测 + SAPI/edge 真实出声 + 本地 ASR 音频链路端到端 + 既有单测与评测全过；已归档）** | tts-announcer | — | 9/9 |
 
-> #1~#13 全部实现完成，待 #1/#4 真麦克风日常复核、#2 真人注册声纹后一起走 `openspec archive` 归档（#9~#13 已全量验证并归档）。文字座舱已就绪：后续开发可直接用 `--text` 纯文字驱动；输入层已细分（可切本地/云端通道、可接新 AI）；每句有编排耗时账单（`[编排]` / `[编排汇总]` / `eval_harness.py`）。
+> #1~#14 全部实现完成，待 #1/#4 真麦克风日常复核、#2 真人注册声纹后一起走 `openspec archive` 归档（#9~#14 已全量验证并归档）。文字座舱已就绪：后续开发可直接用 `--text` 纯文字驱动；输入层已细分（可切本地/云端通道、可接新 AI）；每句有编排耗时账单（`[编排]` / `[编排汇总]` / `eval_harness.py`）；播报可切真实 TTS（`--announce tts`，edge/sapi 自动降级）。
 
 ## ⏭️ 后续路线（未立项，等用户点名）
 
 | 方向 | 说明 |
 |---|---|
-| 播报接真实 TTS | 播报器插口已留（`harness.py` `ANNOUNCERS`）；可注册 `tts` 播报器让 `[播报]` 真说出口 |
+| 语音打断播报 | 播报期间当前耳朵静音（约 2-4s）；后续可做播放热停，让「停」立刻掐掉播报 |
+| 更多 TTS 提供方 | 契约/注册表已留（`tts_providers.py`）；接 GPT-SoVITS / CosyVoice 等只需注册提供方 + `--tts-provider` |
 | 座舱 ↔ 个人记忆显式迁移 | 两库已定分开维护、不互通；需要搬运时走显式复制/导入（如 `seed_cabin.py`），不做自动同步 |
 
 ## 常用命令

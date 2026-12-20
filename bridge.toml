@@ -72,7 +72,16 @@ workmem_ttl_sec = 300
 #   harness = "on"：每轮打印 [编排] 一行（耳朵/闸门/声纹/记忆/执行/播报/落档 各段耗时）、
 #                   会话结束打印 [编排汇总]（avg/p95）；off = 完全关闭（不打印、不写 trace）
 harness = "on"
-# 播报出口：console = 打印 [播报] …（任务完成/失败、记住啦、已停止任务）；off = 静默
+# 播报出口（add-tts-announcer，v0.14.0）：
+#   console = 只打印 [播报] …（任务完成/失败、记住啦、已停止任务；默认，安静）
+#   tts     = 真说出口：合成语音播放 + 保留 [播报] 文本行（播报期间耳朵静默防回声，失败自动降级纯文字）
+#   off     = 静默
 announce = "console"
+# TTS 提供方（--announce tts 时生效）：auto = edge 在线神经语音 → sapi 离线保底；edge / sapi 可指定
+tts_provider = "auto"
+# 语音音色（edge 如 zh-CN-XiaoxiaoNeural；sapi 匹配描述子串如 Huihui/Zira；留空自动选中文）
+# tts_voice = "zh-CN-XiaoxiaoNeural"
+# 语速（如 "+10%" / "-5%"，默认 +0%；edge 直接生效，sapi 换算 -10..10 档）
+# tts_rate = "+0%"
 # 编排 trace JSONL 路径（可选；留空时开日志则写 <log-dir>/traces.jsonl，--no-log 不写）
 # trace_file = "logs/traces.jsonl"

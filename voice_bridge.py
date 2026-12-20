@@ -1,6 +1,6 @@
 """
 direct voice control bridge — 对着麦克风说话，直接驱动 freefall 执行。
-版本 0.13.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
+版本 0.14.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
 
 输入层细分（split-input-layer）：耳朵 = 可插拔 ASR 通道（asr_providers.py）
   - dashscope（默认）：Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
@@ -26,6 +26,8 @@ direct voice control bridge — 对着麦克风说话，直接驱动 freefall �
       SenseVoice 离线；planner 模型与网关可配置（--planner-model / --planner-base-url / --planner-key-env）
   - Harness 编排（add-harness-orchestration）：每句统一走「耳朵→闸门→声纹→记忆→执行→播报→落档」分段打点
       （harness.py）→ 每轮 `[编排]` 一行 + 会话 `[编排汇总]` + 可选 JSONL trace；播报出口可插拔（--announce）
+  - TTS 播报（add-tts-announcer）：--announce tts 把结果真说出口（tts_providers.py：edge 在线神经语音 /
+      sapi Windows 离线语音，自动降级）；播报期间与尾巴静默耳朵防回声（--tts-provider/--tts-voice/--tts-rate）
 
 用法：
   python voice_bridge.py                    # 真麦克风，真执行 (--live)
@@ -50,7 +52,8 @@ from executors import (EXECUTORS, get_executor, available as executors_available
 from asr_providers import (create as create_asr_channel,
                            available as asr_available,
                            DEFAULT_REALTIME_MODEL, DEFAULT_STT_MODEL)
-from harness import Harness, get_announcer, ANNOUNCE_NAMES
+from harness import Harness, get_announcer, announce_names, ECHO_TAIL_SEC
+from tts_providers import provider_names as tts_provider_names, normalize_rate, DEFAULT_TTS_PROVIDER
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREEFFALL_DIR = os.path.join(HERE, "src-freefall")
@@ -322,6 +325,7 @@ class Bridge:
         # 同时兼容测试用 __new__ 构造（_harness/_announcer 惰性兜底）
         self.harness = None
         self.announcer = None
+        self._mute_until = 0.0   # 播报/回声静音窗截止（TTS 播报期间与尾巴，耳朵丢弃 ASR 事件）
         self._init_harness()
 
     def _init_harness(self):
@@ -335,8 +339,16 @@ class Bridge:
             self.harness = Harness(enabled=enabled, trace_path=trace_path)
         except Exception:
             self.harness = Harness(enabled=False)
+        an_name = getattr(a, "announce", "console")
         try:
-            self.announcer = get_announcer(getattr(a, "announce", "console"))
+            if str(an_name or "").strip().lower() == "tts":
+                self.announcer = get_announcer(
+                    "tts",
+                    provider=getattr(a, "tts_provider", None) or DEFAULT_TTS_PROVIDER,
+                    voice=getattr(a, "tts_voice", None) or None,
+                    rate=getattr(a, "tts_rate", None) or None)
+            else:
+                self.announcer = get_announcer(an_name)
         except Exception:
             self.announcer = get_announcer("console")
 
@@ -350,18 +362,46 @@ class Bridge:
             self._init_harness()
         return self.announcer
 
-    def _announce(self, trace, text):
-        """播报阶段（broadcast，可插拔出口）：console 打印 [播报]、off 静默；记录到 trace。"""
-        with trace.stage("broadcast") as sp:
+    def _ears_muted(self):
+        """播报回声窗：TTS 播报中或播后尾巴期间，耳朵丢弃 ASR 事件（防听到自己）。"""
+        if time.time() < getattr(self, "_mute_until", 0.0):
+            return True
+        try:
+            fn = getattr(self._announcer_obj(), "in_speech", None)
+        except Exception:
+            return False
+        if callable(fn):
             try:
-                spoken = self._announcer_obj().say(text)
+                return bool(fn())
             except Exception:
-                spoken = ""
-            if spoken:
-                sp.note = spoken
-            else:
-                sp.status = "skip"
-                sp.note = "播报关闭"
+                return False
+        return False
+
+    async def _announce(self, trace, text):
+        """播报阶段（broadcast，可插拔出口）：console 打印 [播报]、tts 真说出口、off 静默；记录到 trace。
+        语音播报（audible）在工作线程合成+播放，期间垫高耳朵静音窗（结束按尾巴重设）防回声。"""
+        with trace.stage("broadcast") as sp:
+            ann = self._announcer_obj()
+            audible = bool(getattr(ann, "audible", False))
+            try:
+                if audible:
+                    self._mute_until = time.time() + 30.0  # 合成+播放全程屏蔽耳朵（finally 按尾巴重设）
+                try:
+                    if audible:
+                        spoken = await asyncio.to_thread(ann.say, text)
+                    else:
+                        spoken = ann.say(text)
+                finally:
+                    if audible:
+                        self._mute_until = time.time() + ECHO_TAIL_SEC
+                if spoken:
+                    sp.note = spoken
+                else:
+                    sp.status = "skip"
+                    sp.note = "播报关闭"
+            except Exception as e:
+                sp.status = "error"
+                sp.note = f"播报异常:{type(e).__name__}"
 
     def _kws_open(self, now):
         """KWS 放行开窗：执行中（要听停止词）/ 任务后跟进窗口 / 唤醒命中后的拼接窗口。"""
@@ -642,7 +682,7 @@ class Bridge:
                 else:
                     print(f"  [记忆] 记住失败：{content}（写入座舱库被拒）", flush=True)
                 trace.set_outcome("已记住偏好" if ok_r else "记住失败")
-                self._announce(trace, f"记住啦：{content}" if ok_r else f"没记住：{content}")
+                await self._announce(trace, f"记住啦：{content}" if ok_r else f"没记住：{content}")
                 print("[继续听...]", flush=True)
                 return
             parts = []
@@ -681,7 +721,7 @@ class Bridge:
                 # 播报段：任务结果说给用户听（console 打印 / off 静默）
                 msg = (f"任务完成（耗时 {elapsed:.1f}s{'，动作 ' + str(len(acts)) + ' 条' if acts else ''}）"
                        if ok_task else f"任务失败（退出码 {rc}，耗时 {elapsed:.1f}s）")
-                self._announce(trace, msg)
+                await self._announce(trace, msg)
                 # 落档段：会话工作记忆 + 座舱 L3 经历
                 with trace.stage("persist") as psp:
                     pnotes = []
@@ -781,7 +821,7 @@ class Bridge:
                                 killed = await self.stop_task("层2判定 STOP")
                                 trace.set_outcome("层2判停")
                                 if killed:
-                                    self._announce(trace, "已停止任务")
+                                    await self._announce(trace, "已停止任务")
                             else:
                                 gsp.note = "层2 CONTINUE"
                                 print("  [层2] CONTINUE → 丢弃不执行", flush=True)
@@ -801,7 +841,7 @@ class Bridge:
                         killed = await self.stop_task(cleaned)
                         trace.set_outcome("停止任务" if killed else "停止（无任务）")
                         if killed:
-                            self._announce(trace, "已停止任务")
+                            await self._announce(trace, "已停止任务")
                         return
                     # task：跟进窗口/无唤醒门模式下，含停字的句子先过层2，防「停下来看看菜单」被当任务执行
                     if trig and self.args.stop_instant and not why.startswith("唤醒"):
@@ -811,7 +851,7 @@ class Bridge:
                             killed = await self.stop_task("层2判定 STOP")
                             trace.set_outcome("层2判停")
                             if killed:
-                                self._announce(trace, "已停止任务")
+                                await self._announce(trace, "已停止任务")
                         else:
                             gsp.note = "层2 CONTINUE"
                             print("  [层2] CONTINUE → 丢弃不执行", flush=True)
@@ -841,6 +881,13 @@ class Bridge:
         else:
             print(f"[工作记忆] 开：最近 {self.workmem.max_turns} 轮 / 有效期 {self.workmem.ttl_sec:.0f}s / "
                   f"≤600B，仅本机内存不落盘（供「再大一点」「换一个」等指代）", flush=True)
+        try:
+            ann = self._announcer_obj()
+            if getattr(ann, "audible", False):
+                desc = ann.describe() if hasattr(ann, "describe") else ann.name
+                print(f"[TTS] 播报出口=tts 提供方={desc}；播报期间耳朵静默防回声（--announce off 关闭）", flush=True)
+        except Exception:
+            pass
 
     async def _run_text(self):
         """文字输入模式（add-text-input-mode）：打字即「你说的话」。
@@ -1067,6 +1114,13 @@ class Bridge:
                     break
                 t = ev.get("type", "")
                 if t == "other":
+                    continue
+                if t in ("delta", "completed", "speech_started", "speech_stopped") and self._ears_muted():
+                    # 播报回声窗（TTS 说自己听到）：丢弃 ASR 事件并复位本句状态，防止播报后残句误触发
+                    fired = False; fired_src = None; current = ""
+                    stop_pending = False; after_completed = True
+                    instant_t = None; instant_word = None
+                    ear_start = None; last_fired_text = ""
                     continue
                 if os.environ.get("BRIDGE_TRACE"):
                     print(f"  [ev {time.time():.2f}] {t} {json.dumps(ev, ensure_ascii=False)[:110]}", flush=True)
@@ -1298,9 +1352,20 @@ def apply_settings(args, cfg):
     if an is None:
         an = cfg.get("announce", "console")
     an = str(an).strip().lower()
-    args.announce = an if an in ANNOUNCE_NAMES else "console"
+    args.announce = an if an in announce_names() else "console"
     if getattr(args, "trace_file", None) is None:
         args.trace_file = cfg.get("trace_file") or None
+    # TTS 播报（add-tts-announcer）：提供方 / 音色 / 语速；命令行 > bridge.toml > 默认
+    tp = getattr(args, "tts_provider", None)
+    if tp is None:
+        tp = cfg.get("tts_provider", DEFAULT_TTS_PROVIDER)
+    tp = str(tp).strip().lower()
+    args.tts_provider = tp if tp in tts_provider_names() else DEFAULT_TTS_PROVIDER
+    if getattr(args, "tts_voice", None) is None:
+        args.tts_voice = cfg.get("tts_voice") or None
+    if getattr(args, "tts_rate", None) is None:
+        args.tts_rate = cfg.get("tts_rate") or None
+    args.tts_rate = normalize_rate(args.tts_rate)
     return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
             "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
             "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi, "mem": args.mem,
@@ -1310,7 +1375,8 @@ def apply_settings(args, cfg):
             "realtime_model": args.realtime_model, "stt_model": args.stt_model,
             "planner_model": PLANNER_MODEL, "planner_base_url": PLANNER_BASE_URL,
             "planner_key_env": PLANNER_KEY_ENV, "skydive_cmd": args.skydive_cmd,
-            "harness": args.harness, "announce": args.announce, "trace_file": args.trace_file}
+            "harness": args.harness, "announce": args.announce, "trace_file": args.trace_file,
+            "tts_provider": args.tts_provider, "tts_voice": args.tts_voice, "tts_rate": args.tts_rate}
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1371,8 +1437,14 @@ def main():
                     help="规划模型 API key 的环境变量名(默认 TOKEN_PLAN_API_KEY)")
     ap.add_argument("--harness", choices=("on", "off"), default=None,
                     help="Harness 编排打点(默认 bridge.toml 或 on)：每轮 [编排] + 会话 [编排汇总] + JSONL trace；off 关闭")
-    ap.add_argument("--announce", choices=("console", "off"), default=None,
-                    help="播报出口(默认 bridge.toml 或 console)：结果说给用户听；off 静默")
+    ap.add_argument("--announce", choices=announce_names(), default=None,
+                    help="播报出口(默认 bridge.toml 或 console)：console=打印 [播报]；tts=真说出口+打印；off=静默")
+    ap.add_argument("--tts-provider", choices=tts_provider_names(), default=None,
+                    help="TTS 提供方(默认 bridge.toml 或 auto)：auto=edge 在线→sapi 离线降级；edge=在线神经语音；sapi=Windows 离线语音")
+    ap.add_argument("--tts-voice", default=None,
+                    help="TTS 音色(默认按提供方：edge=zh-CN-XiaoxiaoNeural；sapi 匹配描述子串如 Huihui/Zira)")
+    ap.add_argument("--tts-rate", default=None,
+                    help="TTS 语速(如 +10%% / -5%%，默认 0%%)")
     ap.add_argument("--trace-file", default=None,
                     help="编排 trace JSONL 路径(默认：开日志时写 <log-dir>/traces.jsonl；--no-log 则不写)")
     ap.add_argument("--no-log", action="store_true", help="关闭会话日志落盘")
@@ -1389,6 +1461,7 @@ def main():
         print("[提示] 未设 TOKEN_PLAN_API_KEY：本地 ASR 可用，但 freefall 规划执行需要 key", flush=True)
     log_path = None if args.no_log else setup_logging(args.log_dir)
     if log_path:
+        ann_disp = args.announce + (f"(tts={eff['tts_provider']})" if args.announce == "tts" else "")
         print(f"[日志] 本次会话全量落盘: {log_path}", flush=True)
         print(f"[配置] 来源={'bridge.toml' if cfg_path else '默认(无 bridge.toml)'} | "
               f"唤醒词={'/'.join(eff['wake']) or '关'}({eff['wake_src']}) "
@@ -1396,7 +1469,7 @@ def main():
               f"vad_thr={eff['vad_thr']} kws={eff['kws']} roi={eff['roi']} mem={eff['mem']} "
               f"asr={eff['asr']} planner={eff['planner_model']} "
               f"workmem={eff['workmem']}({eff['workmem_turns']}轮/{eff['workmem_ttl']:.0f}s) "
-              f"executor={eff['executor']} harness={eff['harness']} announce={eff['announce']} "
+              f"executor={eff['executor']} harness={eff['harness']} announce={ann_disp} "
               f"停止词={eff['stop_words']}个", flush=True)
     try:
         asyncio.run(Bridge(args).run())

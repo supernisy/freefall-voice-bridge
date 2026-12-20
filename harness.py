@@ -9,13 +9,15 @@
   - 每轮 `TurnTrace` 记录各段 ms / status / note；结束打印一行 `[编排] …`
   - 会话级 `Harness` 汇总各阶段 avg/p95/max，结束打印 `[编排汇总] …`
   - 可选 JSONL trace（每轮一行）供 `eval_harness.py` 离线评测消费
-  - 播报出口可插拔：`console`（默认打印 `[播报] …`）/ `off`（静默）；后续 TTS 只需注册新播报器
+  - 播报出口可插拔（`get_announcer` / `register_announcer`）：`console`（打印 `[播报] …`）/ `off`（静默）
+    / `tts`（真实语音：合成→播放 + 保留 `[播报]` 文本；提供方见 tts_providers.py）
   - 任何写文件/播报异常静默降级，绝不阻断主流程
 """
 import json
 import math
 import os
 import time
+from collections import OrderedDict
 
 STAGES = ("ear", "gate", "voiceprint", "memory", "hand", "broadcast", "persist")
 STAGE_LABELS = {
@@ -162,10 +164,14 @@ class TurnTrace:
         }
 
 
-# ---------- 播报出口（可插拔：console / off；后续 TTS 注册新播报器即可） ----------
+# ---------- 播报出口（可插拔：console / tts / off；register_announcer 可注册新出口） ----------
+
+ECHO_TAIL_SEC = 0.7     # TTS 播完后的耳朵静音尾巴（吞掉回声迟到事件）
+
 
 class ConsoleAnnouncer:
     name = "console"
+    audible = False
 
     def say(self, text):
         msg = _short(text, MSG_MAX)
@@ -177,19 +183,182 @@ class ConsoleAnnouncer:
 
 class OffAnnouncer:
     name = "off"
+    audible = False
 
     def say(self, text):
         return ""
 
 
+class TtsAnnouncer:
+    """真实 TTS 播报出口（--announce tts）：合成 → 播放，同时保留 `[播报]` 文本行。
+
+    - provider: auto（默认，按 tts_providers.resolve 链 edge→sapi 逐个尝试）/ edge / sapi
+    - voice / rate: 透传提供方（rate 形如 "+10%"）
+    - audible=True：语音层据此在播报期间与尾部静默耳朵（防听到自己）
+    - 失败自动降级下一个提供方；全失败则退回纯文字 `[播报]`，绝不抛异常
+    - 成功合成结果按文本 LRU 缓存（≤24 条），重复播报不再联网/合成
+    """
+    name = "tts"
+    audible = True
+    CACHE_MAX = 24
+
+    def __init__(self, provider=None, voice=None, rate=None, player=None, echo=True,
+                 echo_fn=None, tail_sec=ECHO_TAIL_SEC):
+        self.provider_name = str(provider or "auto").strip().lower() or "auto"
+        self.voice = voice or None
+        self.rate = rate or None
+        self.echo = bool(echo)
+        self._echo = echo_fn or (lambda s: print(s, flush=True))
+        self._player = player
+        self.tail_sec = float(tail_sec)
+        self._chain = None
+        self._cache = OrderedDict()
+        self._warned = False
+        self.last_provider = ""
+        self.last_synth_ms = 0.0
+        self.last_play_ms = 0.0
+        self.last_error = ""
+        self.speaking = False
+        self.speak_until = 0.0
+
+    def _resolve(self):
+        if self._chain is not None:
+            return self._chain
+        try:
+            import tts_providers as tp
+            self._chain = tp.resolve(self.provider_name)
+            if not self._chain:
+                if self.provider_name == "auto":
+                    self.last_error = "无可用 TTS 提供方（edge-tts/soundfile 或 Windows SAPI 缺失）"
+                else:
+                    self.last_error = tp.unavailable_reason(self.provider_name)
+        except Exception as e:
+            self._chain = []
+            self.last_error = f"{type(e).__name__}: {e}"
+        return self._chain
+
+    def describe(self):
+        chain = self._resolve()
+        if not chain:
+            return f"未就绪（{self.last_error or '无可用提供方'}）→ 仅文字播报"
+        names = "+".join(getattr(p, "name", "?") for p in chain)
+        return f"{names}（{self.provider_name}；失败自动降级）"
+
+    def in_speech(self):
+        """是否正在出声（含播后尾巴）：语音层据此静默耳朵防回声。"""
+        return self.speaking or time.time() < self.speak_until
+
+    def _play(self, samples, sr):
+        if self._player is not None:
+            return self._player(samples, sr)
+        import tts_providers as tp
+        return tp.play_clip(samples, sr)
+
+    def say(self, text):
+        msg = _short(text, MSG_MAX)
+        if not msg:
+            return ""
+        if self.echo:
+            try:
+                self._echo(f"  [播报] {msg}")
+            except Exception:
+                pass
+        chain = self._resolve()
+        if not chain:
+            if not self._warned:
+                self._warned = True
+                print(f"  [TTS] 不可用（{self.last_error or '无可用提供方'}）→ 仅文字播报", flush=True)
+            return msg
+        key = (msg, self.voice, self.rate)
+        clip = self._cache.get(key)
+        synth_ms = 0.0
+        errs = []
+        if clip is not None:
+            self._cache.move_to_end(key)
+        else:
+            for prov in chain:
+                t0 = time.perf_counter()
+                try:
+                    samples, sr = prov.synthesize(msg, voice=self.voice, rate=self.rate)
+                    synth_ms += (time.perf_counter() - t0) * 1000.0
+                    if samples is None or len(samples) == 0:
+                        raise RuntimeError("合成结果为空")
+                    clip = (samples, int(sr), getattr(prov, "name", "?"))
+                    self._cache[key] = clip
+                    while len(self._cache) > self.CACHE_MAX:
+                        self._cache.popitem(last=False)
+                    errs = []
+                    break
+                except Exception as e:
+                    synth_ms += (time.perf_counter() - t0) * 1000.0
+                    errs.append(f"{getattr(prov, 'name', '?')}: {type(e).__name__}: {e}")
+        if clip is None:
+            self.last_error = "; ".join(errs)[:200]
+            self.last_synth_ms = synth_ms
+            print(f"  [TTS] 播报失败（{self.last_error}）→ 仅文字播报", flush=True)
+            return msg
+        samples, sr, pname = clip
+        self.last_provider = pname
+        self.last_synth_ms = synth_ms
+        try:
+            self.speaking = True
+            self.speak_until = max(self.speak_until,
+                                   time.time() + len(samples) / float(sr) + self.tail_sec)
+            t0 = time.perf_counter()
+            self._play(samples, sr)
+            self.last_play_ms = (time.perf_counter() - t0) * 1000.0
+            self.last_error = ""
+        except Exception as e:
+            self.last_error = f"播放失败: {type(e).__name__}: {e}"
+            print(f"  [TTS] {self.last_error} → 仅文字播报", flush=True)
+        finally:
+            self.speaking = False
+            self.speak_until = time.time() + self.tail_sec
+        return msg
+
+
 ANNOUNCERS = {"console": ConsoleAnnouncer(), "off": OffAnnouncer()}
-ANNOUNCE_NAMES = ("console", "off")
+ANNOUNCE_NAMES = ("console", "tts", "off")
+ANNOUNCER_FACTORIES = {
+    "console": lambda **kw: ANNOUNCERS["console"],
+    "tts": lambda **kw: TtsAnnouncer(**kw),
+    "off": lambda **kw: ANNOUNCERS["off"],
+}
 
 
-def get_announcer(name="console"):
-    """播报器工厂：未知/空 → console。"""
+def announce_names():
+    """当前可用播报出口名（含 register_announcer 注册的）。"""
+    return tuple(ANNOUNCER_FACTORIES.keys())
+
+
+def register_announcer(name, factory):
+    """注册自定义播报出口：name -> 可调用工厂（**kw → 带 say(text)->str 的对象）或现成对象。"""
+    key = str(name or "").strip().lower()
+    if not key:
+        raise ValueError("播报器名称不能为空")
+    if callable(factory):
+        ANNOUNCER_FACTORIES[key] = factory
+    else:
+        ANNOUNCER_FACTORIES[key] = lambda **kw: factory
+        ANNOUNCERS[key] = factory
+    return key
+
+
+def get_announcer(name="console", **opts):
+    """播报器工厂：未知/空 → console；tts 可带 provider/voice/rate 等参数。"""
     key = str(name or "console").strip().lower()
-    return ANNOUNCERS.get(key, ANNOUNCERS["console"])
+    if key not in ANNOUNCER_FACTORIES:
+        key = "console"
+    factory = ANNOUNCER_FACTORIES[key]
+    try:
+        return factory(**opts)
+    except TypeError:
+        try:
+            return factory()
+        except Exception:
+            return ANNOUNCERS["console"]
+    except Exception:
+        return ANNOUNCERS["console"]
 
 
 # ---------- 统计工具 ----------

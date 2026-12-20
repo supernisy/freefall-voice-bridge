@@ -21,6 +21,7 @@
        ──► 座舱管家记忆（默认 auto）：座舱库自包含（管家 L1~L3 + 背景底库 L4，本机维护）+ 声纹身份过滤 + 预算控制
        ──► Harness 编排（harness.py）：每句分段打点「耳朵→闸门→声纹→记忆→执行→播报→落档」
             每轮 [编排] 一行 + 会话 [编排汇总] + JSONL trace；eval_harness.py 离线评测
+            播报出口可插拔（--announce console|tts|off）：tts 真说出口（tts_providers.py：edge 在线 / sapi 离线）
 ```
 
 设计原则：**能在本地规则解决的绝不进模型**——闸门、安全确认（decider=local）、
@@ -63,7 +64,8 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `--roi on|off`（ROI 裁剪送视觉，默认 on）、`--workmem on|off`（会话工作记忆，默认 on；`--workmem-turns` / `--workmem-ttl`）、`--text "…"`/`--text -`（文字输入模式，跳过音频层）、
 `--asr dashscope|local`（输入层 ASR 通道，默认 dashscope；`--asr-model` 指定本地模型）、`--realtime-model` / `--stt-model`（云端模型名）、
 `--planner-model` / `--planner-base-url` / `--planner-key-env`（规划模型切换，接新 AI 只改配置）、`--skydive-cmd`（skydive 适配器命令模板）、
-`--harness on|off`（编排打点，默认 on）、`--announce console|off`（播报出口，默认 console）、`--trace-file`（trace JSONL 路径）。
+`--harness on|off`（编排打点，默认 on）、`--announce console|tts|off`（播报出口，默认 console；tts=真说出口）、
+`--tts-provider auto|edge|sapi` / `--tts-voice` / `--tts-rate`（TTS 提供方/音色/语速）、`--trace-file`（trace JSONL 路径）。
 
 ### 输入层细分（v0.11.0，耳朵可换：云端 / 本地离线 + 新 AI 可切）
 
@@ -130,6 +132,32 @@ python eval_harness.py --list
 读每步 trace 断言 `outcome`、阶段有无/状态/备注与耗时上限，输出用例表（墙钟 + 各段平均耗时）与通过率；任一失败非零退出；`--json` 导出完整报告。
 实测耗时洞察：`gate`（闸门）≈0.1ms，`hand`（执行器）是大头；`memory`/`persist` 的本地 LMR 召回与落档各约 0.5~0.8s，是下一步优化线索。
 
+### 真实 TTS 播报 + 可插拔语音提供方（v0.14.0，`--announce tts`）
+
+`[播报]` 不再只是打印——加 `--announce tts`（或 `bridge.toml` `announce = "tts"`）后，任务完成/失败、口述记住、已停止任务会**真的说出口**，同时保留 `[播报]` 文本行（日志/评测照常可读）：
+
+```text
+[原文] 电脑，打开记事本  <唤醒:电脑 | 文字>
+[听懂] 打开记事本
+  [执行中] 假任务占位 1s（--fake-busy 测试模式）
+  [播报] 任务完成（耗时 1.0s）          ← 同时扬声器念出来
+[编排] #1 文字 总=6120.6ms | 闸门=0.2ms(唤醒:电脑) 记忆=0.0ms(无命中) 执行=1020.5ms(假任务1s) 播报=5099.6ms(任务完成（耗时 1.0s）) 落档=0.1ms(工作记忆) → 任务成功
+```
+
+- **TTS 提供方契约**（`tts_providers.py`）：`TtsProvider.name / available() / describe() / synthesize(text, voice, rate) -> (float32 单声道波形, sr)` + 注册表（`register / unregister / provider_names / resolve / available_providers`）；`play_clip(samples, sr)` 用 sounddevice 阻塞播完
+- 内置两家，`auto` 按 **edge → sapi** 顺序自动降级：
+  | 提供方 | 类型 | 说明 |
+  |---|---|---|
+  | `edge`（默认优先） | 在线神经语音 | edge-tts，默认 `zh-CN-XiaoxiaoNeural`，需网络 + `edge-tts`/`soundfile`；音质最好 |
+  | `sapi`（离线保底） | Windows 本机 SAPI | Microsoft Huihui 中文桌面语音，无网络无 key，纯本机合成 |
+- **切换/调音**：`--tts-provider auto|edge|sapi`、`--tts-voice <名称/描述子串>`（edge 如 `zh-CN-XiaoyiNeural`；sapi 如 `Huihui`/`Zira`）、`--tts-rate +10%`；`bridge.toml` 同名键 `tts_provider` / `tts_voice` / `tts_rate`；优先级 命令行 > toml > 默认
+- **失败不吭声就降级**：edge 断网/合成失败 → 自动试 sapi；全失败 → 打印 `[TTS] 播报失败…→ 仅文字播报`，绝不抛异常；同一句成功合成后 LRU 缓存（≤24 条），重复播报不再联网
+- **回声防护**：TTS 播报期间 + 播完 0.7s 尾巴，耳朵丢弃 ASR 事件并复位本句状态（防麦克风听到自己的播报）——语音模式下播报结束即可继续说话
+- **接新 TTS 只注册提供方**：继承 `TtsProvider` + `@register`，然后 `--tts-provider <name>`；自定义播报出口也可 `harness.register_announcer(name, factory)`
+- 默认仍 `announce = "console"`（只打印不出声），不影响既有安静/测试场景
+
+**实测**（`--fake-busy 1`）：`--announce tts --tts-provider sapi` 全链路 3.9s（合成 0.36s + 播报 ~3.2s）；默认 `auto` 走 edge 播报 5.1s（含联网合成）；本地 ASR 音频链路 `--wav-mic --asr local --announce tts --tts-provider sapi` 全链路通过。
+
 ### 语音会话工作记忆（v0.10.0，指代上下文）
 
 车机记忆的灵魂：说完「打开计算器窗口」，再说「把它再放大一点」「换一个」「刚才那个」「关掉它」，现在 planner 能接得住了：
@@ -183,7 +211,10 @@ planner_key_env = "TOKEN_PLAN_API_KEY"            # 规划模型 key 所在环�
 # asr_model = "C:\\...\\sensevoice"               # 本地模型目录（留空自动找）
 # skydive_cmd = ["skydive", "run", "--text", "{text}"]  # skydive 升级适配器命令模板
 harness = "on"             # Harness 编排打点（off=不打印 [编排]/[编排汇总]，不写 trace）
-announce = "console"       # 播报出口（console=打印 [播报] … | off=静默）
+announce = "console"       # 播报出口（console=打印 [播报] … | tts=真说出口+打印 | off=静默）
+tts_provider = "auto"      # TTS 提供方：auto=edge 在线→sapi 离线降级 | edge | sapi
+# tts_voice = "zh-CN-XiaoxiaoNeural"  # 音色（edge 名称；sapi 描述子串如 Huihui）
+# tts_rate = "+0%"         # 语速（如 "+10%" / "-5%"）
 # trace_file = "logs/traces.jsonl"  # 编排 trace JSONL（留空：开日志写 <log-dir>/traces.jsonl）
 # stop_words = [...]       # 可选：覆盖内置停止词表
 ```
@@ -233,6 +264,7 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 - [x] 输入层细分 + 新 AI 接入（v0.11.0，split-input-layer）：`AsrChannel` 契约、dashscope 云端 / local SenseVoice 本地通道、planner 模型/网关可配置
 - [x] skydive 升级适配器（v0.12.0，add-skydive-executor-adapter）：`SkydiveExecutor` 命令模板可配、JSONL 事件/动作摘要、缺失安全降级 127
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
+- [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
 
 ## License
 
