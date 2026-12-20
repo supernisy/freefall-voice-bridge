@@ -1,6 +1,6 @@
 """
 direct voice control bridge — 对着麦克风说话，直接驱动 freefall 执行。
-版本 0.14.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
+版本 0.15.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
 
 输入层细分（split-input-layer）：耳朵 = 可插拔 ASR 通道（asr_providers.py）
   - dashscope（默认）：Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
@@ -28,6 +28,8 @@ direct voice control bridge — 对着麦克风说话，直接驱动 freefall �
       （harness.py）→ 每轮 `[编排]` 一行 + 会话 `[编排汇总]` + 可选 JSONL trace；播报出口可插拔（--announce）
   - TTS 播报（add-tts-announcer）：--announce tts 把结果真说出口（tts_providers.py：edge 在线神经语音 /
       sapi Windows 离线语音，自动降级）；播报期间与尾巴静默耳朵防回声（--tts-provider/--tts-voice/--tts-rate）
+  - 播报热停（add-tts-hotstop）：播报中半开耳朵——听到「停/别说了/闭嘴…」短句立刻掐掉播报
+      （分块播放 + stop 事件 ~0.1-0.25s 生效；自带播报回声排除，不误掐自己）；--tts-interrupt on|off
 
 用法：
   python voice_bridge.py                    # 真麦克风，真执行 (--live)
@@ -52,7 +54,9 @@ from executors import (EXECUTORS, get_executor, available as executors_available
 from asr_providers import (create as create_asr_channel,
                            available as asr_available,
                            DEFAULT_REALTIME_MODEL, DEFAULT_STT_MODEL)
-from harness import Harness, get_announcer, announce_names, ECHO_TAIL_SEC
+from harness import (Harness, get_announcer, announce_names, ECHO_TAIL_SEC,
+                     hot_stop_hit, echo_like, MSG_MAX as _ANN_MSG_MAX,
+                     HOT_STOP_SWALLOW_SEC)
 from tts_providers import provider_names as tts_provider_names, normalize_rate, DEFAULT_TTS_PROVIDER
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -326,6 +330,9 @@ class Bridge:
         self.harness = None
         self.announcer = None
         self._mute_until = 0.0   # 播报/回声静音窗截止（TTS 播报期间与尾巴，耳朵丢弃 ASR 事件）
+        self._announce_text = ""     # 当前正在播报的文本（热停防回声比对）
+        self._speaking_trace = None  # 当前正在播报的轮次轨迹
+        self._swallow_until = 0.0    # 热停后的吞句窗截止（吞掉「停一下」残余转写，防回灌闸门）
         self._init_harness()
 
     def _init_harness(self):
@@ -377,15 +384,64 @@ class Bridge:
                 return False
         return False
 
+    def _swallow_event(self, t):
+        """热停后的吞句窗：窗口内吞掉残余转写，遇 speech_started（新句）提前结束。返回 True=吞掉。"""
+        su = getattr(self, "_swallow_until", 0.0) or 0.0
+        if not su or time.time() >= su:
+            return False
+        if t == "speech_started":
+            self._swallow_until = 0.0
+        return True
+
+    def _hot_stop_on(self):
+        """播报热停开关（--tts-interrupt，默认 on；兼容测试桩缺字段）。"""
+        a = getattr(self, "args", None)
+        return str(getattr(a, "tts_interrupt", "on") or "on").strip().lower() != "off"
+
+    def _hot_stop_try(self, heard):
+        """播报中半开耳朵：听到短促停词（且不是自己播报的回声）→ 立刻掐掉播报。
+        返回命中词（已打断）或 None。由主循环在静音分支里对 delta/completed 调用。"""
+        if not self._hot_stop_on():
+            return None
+        try:
+            ann = self._announcer_obj()
+        except Exception:
+            return None
+        if not getattr(ann, "audible", False) or not hasattr(ann, "stop"):
+            return None
+        if not getattr(ann, "speaking", False):
+            return None  # 播完（尾巴期）或尚未开播：没东西可掐
+        if echo_like(heard, getattr(self, "_announce_text", "") or ""):
+            return None  # 自己的播报声被听到了 → 忽略
+        wakes = _wake_list(getattr(getattr(self, "args", None), "wake", None))
+        hit = hot_stop_hit(heard, wakes)
+        if not hit:
+            return None
+        try:
+            stopped = bool(ann.stop())
+        except Exception:
+            stopped = False
+        if not stopped:
+            return None
+        self._swallow_until = time.time() + HOT_STOP_SWALLOW_SEC
+        self._mute_until = 0.0  # 播报已掐断：没有回声尾巴，耳朵立刻恢复（残余转写由吞句窗吞掉）
+        print(f"\n  [热停] 听到「{hit}」→ 已打断播报", flush=True)
+        return hit
+
     async def _announce(self, trace, text):
         """播报阶段（broadcast，可插拔出口）：console 打印 [播报]、tts 真说出口、off 静默；记录到 trace。
-        语音播报（audible）在工作线程合成+播放，期间垫高耳朵静音窗（结束按尾巴重设）防回声。"""
+        语音播报（audible）在工作线程合成+播放；期间耳朵半开（只认热停词，其余防回声丢弃）。
+        被热停打断时 broadcast 段 note 追加「·热停」、不设回声尾巴。"""
+        spoken = ""
         with trace.stage("broadcast") as sp:
             ann = self._announcer_obj()
             audible = bool(getattr(ann, "audible", False))
+            interrupted = False
             try:
                 if audible:
-                    self._mute_until = time.time() + 30.0  # 合成+播放全程屏蔽耳朵（finally 按尾巴重设）
+                    self._mute_until = time.time() + 30.0  # 合成+播放全程屏蔽耳朵（finally 按结果重设）
+                    self._announce_text = " ".join(str(text or "").split())[:_ANN_MSG_MAX]
+                    self._speaking_trace = trace
                 try:
                     if audible:
                         spoken = await asyncio.to_thread(ann.say, text)
@@ -393,15 +449,22 @@ class Bridge:
                         spoken = ann.say(text)
                 finally:
                     if audible:
-                        self._mute_until = time.time() + ECHO_TAIL_SEC
+                        interrupted = bool(getattr(ann, "interrupted", False))
+                        self._announce_text = ""
+                        self._speaking_trace = None
+                        if interrupted:
+                            self._mute_until = 0.0
+                        else:
+                            self._mute_until = time.time() + ECHO_TAIL_SEC
                 if spoken:
-                    sp.note = spoken
+                    sp.note = (spoken + "·热停") if interrupted else spoken
                 else:
                     sp.status = "skip"
                     sp.note = "播报关闭"
             except Exception as e:
                 sp.status = "error"
                 sp.note = f"播报异常:{type(e).__name__}"
+        return spoken
 
     def _kws_open(self, now):
         """KWS 放行开窗：执行中（要听停止词）/ 任务后跟进窗口 / 唤醒命中后的拼接窗口。"""
@@ -885,7 +948,8 @@ class Bridge:
             ann = self._announcer_obj()
             if getattr(ann, "audible", False):
                 desc = ann.describe() if hasattr(ann, "describe") else ann.name
-                print(f"[TTS] 播报出口=tts 提供方={desc}；播报期间耳朵静默防回声（--announce off 关闭）", flush=True)
+                intr = "喊「停」可热停" if self._hot_stop_on() else "热停关闭"
+                print(f"[TTS] 播报出口=tts 提供方={desc}；播报期间耳朵静默防回声、{intr}（--announce off 关闭）", flush=True)
         except Exception:
             pass
 
@@ -1115,13 +1179,26 @@ class Bridge:
                 t = ev.get("type", "")
                 if t == "other":
                     continue
-                if t in ("delta", "completed", "speech_started", "speech_stopped") and self._ears_muted():
-                    # 播报回声窗（TTS 说自己听到）：丢弃 ASR 事件并复位本句状态，防止播报后残句误触发
-                    fired = False; fired_src = None; current = ""
-                    stop_pending = False; after_completed = True
-                    instant_t = None; instant_word = None
-                    ear_start = None; last_fired_text = ""
-                    continue
+                if t in ("delta", "completed", "speech_started", "speech_stopped"):
+                    # 热停后吞句窗：把「停一下」残余转写吞掉，防止耳朵恢复后回灌闸门变新任务
+                    if self._swallow_event(t):
+                        fired = False; fired_src = None; current = ""
+                        stop_pending = False; after_completed = True
+                        instant_t = None; instant_word = None
+                        ear_start = None; last_fired_text = ""
+                        continue
+                    if self._ears_muted():
+                        # 播报回声窗（TTS 说自己听到）：默认丢弃 ASR 事件并复位本句状态；
+                        # 半开耳朵（add-tts-hotstop）：播报中听到热停词 → 立刻掐播报
+                        if t in ("delta", "completed"):
+                            txt = (ev.get("text") or "").strip()
+                            if txt:
+                                self._hot_stop_try(txt)
+                        fired = False; fired_src = None; current = ""
+                        stop_pending = False; after_completed = True
+                        instant_t = None; instant_word = None
+                        ear_start = None; last_fired_text = ""
+                        continue
                 if os.environ.get("BRIDGE_TRACE"):
                     print(f"  [ev {time.time():.2f}] {t} {json.dumps(ev, ensure_ascii=False)[:110]}", flush=True)
                 if t == "delta":
@@ -1366,6 +1443,11 @@ def apply_settings(args, cfg):
     if getattr(args, "tts_rate", None) is None:
         args.tts_rate = cfg.get("tts_rate") or None
     args.tts_rate = normalize_rate(args.tts_rate)
+    # 播报热停（add-tts-hotstop）：on|off（默认 on）；播报中喊「停/别说了」立刻掐播报
+    ti = getattr(args, "tts_interrupt", None)
+    if ti is None:
+        ti = cfg.get("tts_interrupt", "on")
+    args.tts_interrupt = "off" if str(ti).strip().lower() in ("off", "false", "0", "no", "关") else "on"
     return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
             "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
             "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi, "mem": args.mem,
@@ -1376,7 +1458,8 @@ def apply_settings(args, cfg):
             "planner_model": PLANNER_MODEL, "planner_base_url": PLANNER_BASE_URL,
             "planner_key_env": PLANNER_KEY_ENV, "skydive_cmd": args.skydive_cmd,
             "harness": args.harness, "announce": args.announce, "trace_file": args.trace_file,
-            "tts_provider": args.tts_provider, "tts_voice": args.tts_voice, "tts_rate": args.tts_rate}
+            "tts_provider": args.tts_provider, "tts_voice": args.tts_voice, "tts_rate": args.tts_rate,
+            "tts_interrupt": args.tts_interrupt}
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1445,6 +1528,8 @@ def main():
                     help="TTS 音色(默认按提供方：edge=zh-CN-XiaoxiaoNeural；sapi 匹配描述子串如 Huihui/Zira)")
     ap.add_argument("--tts-rate", default=None,
                     help="TTS 语速(如 +10%% / -5%%，默认 0%%)")
+    ap.add_argument("--tts-interrupt", choices=("on", "off"), default=None,
+                    help="播报热停(默认 bridge.toml 或 on)：播报时喊「停/别说了/闭嘴」立刻掐掉播报；off 关闭")
     ap.add_argument("--trace-file", default=None,
                     help="编排 trace JSONL 路径(默认：开日志时写 <log-dir>/traces.jsonl；--no-log 则不写)")
     ap.add_argument("--no-log", action="store_true", help="关闭会话日志落盘")

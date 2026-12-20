@@ -9,7 +9,8 @@
   - 内置：
       edge（默认云端）：edge-tts 在线神经语音（默认 zh-CN-XiaoxiaoNeural），mp3 → soundfile 解码
       sapi（离线保底）：Windows SAPI 桌面语音（Microsoft Huihui 中文），无网络也能说
-  - play_clip(samples, sr)：经 sounddevice 阻塞播放（播完才返回；耗时由调用方打点）
+  - play_clip(samples, sr, stop_event=None)：经 sounddevice 阻塞播放（播完或被 stop_event
+      热停打断才返回；返回实际播出的秒数）；stop_playback() 设备侧兜底停播
 
 新增 TTS 只需继承 TtsProvider + register(MyProvider)，再用 --tts-provider <name> 选（或写进 auto 顺序）。
 """
@@ -329,17 +330,46 @@ def _com_dispatch_file_stream():
     return win32com.client.Dispatch("SAPI.SpFileStream")
 
 
-def play_clip(samples, sr):
-    """阻塞播放 float32 单声道音频，播完才返回（返回时长秒）；设备/依赖异常抛 RuntimeError。"""
+def play_clip(samples, sr, stop_event=None, block_sec=0.06):
+    """阻塞播放 float32 单声道音频，播完或被热停（stop_event 置位）即返回实际播出时长秒。
+
+    stop_event=None 走 sd.play+sd.wait（整段一次，不可中途掐断）；
+    传入 threading.Event 时改用分块 OutputStream（约 60ms 一块，写前查事件），
+    热停延迟 ≈ 1 块 + 设备缓冲（约 0.1~0.25s）。设备/依赖异常抛 RuntimeError。
+    """
     if samples is None or len(samples) == 0:
         return 0.0
     try:
         import sounddevice as sd
     except Exception as e:
         raise RuntimeError(f"未安装 sounddevice: {type(e).__name__}: {e}")
+    sr = int(sr)
+    if stop_event is None:
+        try:
+            sd.play(samples, sr)
+            sd.wait()
+        except Exception as e:
+            raise RuntimeError(f"音频播放失败: {type(e).__name__}: {e}")
+        return len(samples) / float(sr)
+    import numpy as np
+    n = len(samples)
+    block = max(1, int(sr * float(block_sec)))
+    pos = 0
     try:
-        sd.play(samples, int(sr))
-        sd.wait()
+        with sd.OutputStream(samplerate=sr, channels=1, dtype="float32", latency="low") as st:
+            while pos < n and not stop_event.is_set():
+                chunk = np.ascontiguousarray(samples[pos:pos + block], dtype="float32")
+                st.write(chunk)
+                pos += len(chunk)
     except Exception as e:
         raise RuntimeError(f"音频播放失败: {type(e).__name__}: {e}")
-    return len(samples) / float(sr)
+    return pos / float(sr)
+
+
+def stop_playback():
+    """设备侧兜底立即停播（sounddevice 遗留的 sd.play 句柄）；不抛异常。"""
+    try:
+        import sounddevice as sd
+        sd.stop()
+    except Exception:
+        pass

@@ -22,6 +22,7 @@
        ──► Harness 编排（harness.py）：每句分段打点「耳朵→闸门→声纹→记忆→执行→播报→落档」
             每轮 [编排] 一行 + 会话 [编排汇总] + JSONL trace；eval_harness.py 离线评测
             播报出口可插拔（--announce console|tts|off）：tts 真说出口（tts_providers.py：edge 在线 / sapi 离线）
+            播报热停：播报中半开耳朵，喊「停/别说了/闭嘴」短句立刻掐掉播报（--tts-interrupt on|off）
 ```
 
 设计原则：**能在本地规则解决的绝不进模型**——闸门、安全确认（decider=local）、
@@ -65,7 +66,8 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `--asr dashscope|local`（输入层 ASR 通道，默认 dashscope；`--asr-model` 指定本地模型）、`--realtime-model` / `--stt-model`（云端模型名）、
 `--planner-model` / `--planner-base-url` / `--planner-key-env`（规划模型切换，接新 AI 只改配置）、`--skydive-cmd`（skydive 适配器命令模板）、
 `--harness on|off`（编排打点，默认 on）、`--announce console|tts|off`（播报出口，默认 console；tts=真说出口）、
-`--tts-provider auto|edge|sapi` / `--tts-voice` / `--tts-rate`（TTS 提供方/音色/语速）、`--trace-file`（trace JSONL 路径）。
+`--tts-provider auto|edge|sapi` / `--tts-voice` / `--tts-rate`（TTS 提供方/音色/语速）、
+`--tts-interrupt on|off`（播报热停，默认 on：播报中喊「停」立刻掐掉播报）、`--trace-file`（trace JSONL 路径）。
 
 ### 输入层细分（v0.11.0，耳朵可换：云端 / 本地离线 + 新 AI 可切）
 
@@ -158,6 +160,29 @@ python eval_harness.py --list
 
 **实测**（`--fake-busy 1`）：`--announce tts --tts-provider sapi` 全链路 3.9s（合成 0.36s + 播报 ~3.2s）；默认 `auto` 走 edge 播报 5.1s（含联网合成）；本地 ASR 音频链路 `--wav-mic --asr local --announce tts --tts-provider sapi` 全链路通过。
 
+### 播报热停：播报中喊「停」立刻掐掉（v0.15.0，`--tts-interrupt`）
+
+TTS 播报虽然把耳朵静音防回声，但**半开着一条缝**：播报进行中听到「停 / 停下 / 别说了 / 闭嘴 / 打住 / 安静 / stop」这类**短句**，0.1~0.25 秒内把播报掐断，不用干等它念完：
+
+```text
+[原文] 电脑打开记事本。  <唤醒:电脑 | completed>
+[听懂] 打开记事本
+  [执行中] 假任务占位 2s（--fake-busy 测试模式）
+  [播报] 任务完成（耗时 2.0s）          ← 开始念
+  [热停] 听到「停」→ 已打断播报         ← 播报中喊「停」，约 0.1-0.25s 掐断（这段实际 1.0s 结束，完整念完要 3.97s）
+[编排] #1 completed 总=3006.6ms | … 播报=1015.4ms(任务完成（耗时 2.0s）·热停) …
+```
+
+- **可打断播放**：`tts_providers.play_clip(samples, sr, stop_event)` 传事件时改用分块 `sd.OutputStream`（约 60ms/块，`latency="low"`，写前查事件）；`TtsAnnouncer.stop()` 置事件 + `stop_playback()` 兜底。合成期（edge 联网 ~2s）被喊停也会在合成完直接跳过播放
+- **短句才掐，长句不掐**：`hot_stop_hit` 只认 ≤10 字的停词短句（剥唤醒词、叠字压缩），「停下来看看菜单」这种长句不会打断播报
+- **不误掐自己**：`echo_like` 比对「识别文本 vs 正在播报文本」——播「已停止任务」时听到自己的「停止」判回声忽略（≥2 字子串/字符重合 ≥70%）；单字「停」视为用户真喊停
+- **吞句窗**：热停后 1.5 秒内把「停一下」的残余转写吞掉（遇新句 `speech_started` 提前结束），不会被耳朵恢复后回灌闸门变成一次假停止
+- **立即恢复耳朵**：被掐断的播报没有 0.7s 回声尾巴，`_mute_until` 清零；trace `broadcast` 段 `note` 追加「·热停」
+- 开关：`--tts-interrupt on|off`（默认 `on`）+ `bridge.toml: tts_interrupt`；`off` 回到播报期全静音（只能听完）；`--announce console|off` 时无关
+- 只对喊停词生效：播报中听到其它话仍按回声丢弃（不执行），也不会打断播报
+
+**实测对照**（sapi，「任务完成（耗时 1.0s）」）：完整播完 `播报=3973.7ms`；假耳朵时间表在播报中 0.9s 注入 `delta "停"` → `播报=1015.4ms(…·热停)`、`[热停]` 打印、残余「停一下」被吞无额外轮次。
+
 ### 语音会话工作记忆（v0.10.0，指代上下文）
 
 车机记忆的灵魂：说完「打开计算器窗口」，再说「把它再放大一点」「换一个」「刚才那个」「关掉它」，现在 planner 能接得住了：
@@ -215,6 +240,7 @@ announce = "console"       # 播报出口（console=打印 [播报] … | tts=�
 tts_provider = "auto"      # TTS 提供方：auto=edge 在线→sapi 离线降级 | edge | sapi
 # tts_voice = "zh-CN-XiaoxiaoNeural"  # 音色（edge 名称；sapi 描述子串如 Huihui）
 # tts_rate = "+0%"         # 语速（如 "+10%" / "-5%"）
+tts_interrupt = "on"       # 播报热停：播报中喊「停/别说了/闭嘴」立刻掐播报（off=播报期全静音）
 # trace_file = "logs/traces.jsonl"  # 编排 trace JSONL（留空：开日志写 <log-dir>/traces.jsonl）
 # stop_words = [...]       # 可选：覆盖内置停止词表
 ```
@@ -265,6 +291,7 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 - [x] skydive 升级适配器（v0.12.0，add-skydive-executor-adapter）：`SkydiveExecutor` 命令模板可配、JSONL 事件/动作摘要、缺失安全降级 127
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 - [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
+- [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`
 
 ## License
 
