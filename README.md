@@ -19,6 +19,8 @@
             └─ 截图固定 1280 长边档 + 变化门控（屏幕没变不截）+ ROI 裁剪（inspect 过哪块下轮只送哪块 + 320 缩略图）
        ──► 语音会话工作记忆（最近 5 轮任务+成败+动作摘要，进程内 ≤600B，指代锚点）
        ──► 座舱管家记忆（默认 auto）：座舱库自包含（管家 L1~L3 + 背景底库 L4，本机维护）+ 声纹身份过滤 + 预算控制
+       ──► Harness 编排（harness.py）：每句分段打点「耳朵→闸门→声纹→记忆→执行→播报→落档」
+            每轮 [编排] 一行 + 会话 [编排汇总] + JSONL trace；eval_harness.py 离线评测
 ```
 
 设计原则：**能在本地规则解决的绝不进模型**——闸门、安全确认（decider=local）、
@@ -60,7 +62,8 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `--kws on|off`（本地 KWS 唤醒门，默认 on；off 退回纯文本唤醒门）、`--kws-thr`（命中阈值，越大越严）、`--wav-mic`（离线模拟麦克风走 KWS+VAD 全链路）、
 `--roi on|off`（ROI 裁剪送视觉，默认 on）、`--workmem on|off`（会话工作记忆，默认 on；`--workmem-turns` / `--workmem-ttl`）、`--text "…"`/`--text -`（文字输入模式，跳过音频层）、
 `--asr dashscope|local`（输入层 ASR 通道，默认 dashscope；`--asr-model` 指定本地模型）、`--realtime-model` / `--stt-model`（云端模型名）、
-`--planner-model` / `--planner-base-url` / `--planner-key-env`（规划模型切换，接新 AI 只改配置）、`--skydive-cmd`（skydive 适配器命令模板）。
+`--planner-model` / `--planner-base-url` / `--planner-key-env`（规划模型切换，接新 AI 只改配置）、`--skydive-cmd`（skydive 适配器命令模板）、
+`--harness on|off`（编排打点，默认 on）、`--announce console|off`（播报出口，默认 console）、`--trace-file`（trace JSONL 路径）。
 
 ### 输入层细分（v0.11.0，耳朵可换：云端 / 本地离线 + 新 AI 可切）
 
@@ -96,6 +99,36 @@ python voice_bridge.py --executor skydive --skydive-cmd "C:\Program Files\Skydiv
 - 环境透传 `SKYDIVE_API_KEY`（默认取规划 key）、`SKYDIVE_BASE_URL`（默认取 `planner_base_url`）；子进程挂 `bridge.proc` 供「停止」刹车 kill
 - **未安装也不崩**：找不到可执行文件时打印安装/配置指引并返回 127，不污染状态；默认执行器仍是 freefall
 - 配置：`bridge.toml` `skydive_cmd`（数组或字符串模板，含空格路径推荐数组）/ 命令行 `--skydive-cmd`（CLI > toml > 默认）
+
+### Harness 编排 + 分段耗时 + 离线评测（v0.13.0）
+
+整套「耳朵→闸门→声纹→记忆→执行→播报→落档」收进 `harness.py` 编排层（不改任何业务判定），每句话一条轨迹：
+
+```text
+[原文] 电脑，记住，以后下载都放D盘  <唤醒:电脑 | 文字>
+[播报] 记住啦：下载都放d盘
+[编排] #1 文字 总=1757.5ms | 闸门=0.2ms(唤醒:电脑) 记忆=1757.2ms(口述记住) 播报=0.0ms(记住啦：下载都放d盘) → 已记住偏好
+[编排] #2 文字 总=2276.1ms | 闸门=0.0ms(唤醒:电脑) 记忆=517.2ms(召回1条) 执行=1007.3ms(假任务1s) 播报=0.0ms(任务完成（耗时 1.0s）) 落档=751.3ms(工作记忆+L3落档) → 任务成功
+[编排汇总] 2 轮（已记住偏好 / 任务成功） | 总 avg=2016.8 p95=2276.1ms | 闸门×2 0.1/0.2ms | 记忆×2 1.1s/1.8s | 执行×1 1007.3/1007.3ms | 播报×2 0.0/0.0ms | 落档×1 751.3/751.3ms
+```
+
+- 阶段固定且按发生才出现：`耳朵(ear，音频收句实测) → 闸门(gate) → 声纹(voiceprint) → 记忆(memory) → 执行(hand) → 播报(broadcast) → 落档(persist)`；每段带 `ms / status(ok|skip|drop|blocked|error) / note`
+- 被闸门丢弃的句子只有 `gate` 一段（`status=drop`）；口述记住只有 `gate+memory+broadcast`；文字模式没有 `ear` 段
+- 每轮打印 `[编排] #N …`，会话结束打印 `[编排汇总]`（各阶段 次数 / avg / p95）
+- **播报出口可插拔**（`--announce console|off`，默认 `console` 打印 `[播报] …`）：任务结束「任务完成/失败」、口述记住「记住啦」、刹车「已停止任务」；后续接 TTS 只需注册新播报器
+- **JSONL trace**：`--trace-file path.jsonl` 显式指定，否则开日志时写 `<log-dir>/traces.jsonl`（`--no-log` 不写）；每轮一行，含 `ts/turn/text/src/outcome/total_ms/stages[]`
+- `--harness off` 完全关闭编排打印与 trace（任务/播报照常）；`bridge.toml` 支持 `harness` / `announce` / `trace_file`
+
+**离线编排评测**（文字座舱 · 隔离座舱库 · `--fake-busy 1`，不碰麦克风/真实库/网络）：
+
+```bash
+python eval_harness.py                      # 4 用例：未唤醒丢弃 / 两轮指代 / 记住→召回 / 关闭编排与播报
+python eval_harness.py --case gate_drop --json logs/eval.json
+python eval_harness.py --list
+```
+
+读每步 trace 断言 `outcome`、阶段有无/状态/备注与耗时上限，输出用例表（墙钟 + 各段平均耗时）与通过率；任一失败非零退出；`--json` 导出完整报告。
+实测耗时洞察：`gate`（闸门）≈0.1ms，`hand`（执行器）是大头；`memory`/`persist` 的本地 LMR 召回与落档各约 0.5~0.8s，是下一步优化线索。
 
 ### 语音会话工作记忆（v0.10.0，指代上下文）
 
@@ -149,6 +182,9 @@ planner_base_url = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-m
 planner_key_env = "TOKEN_PLAN_API_KEY"            # 规划模型 key 所在环境变量名
 # asr_model = "C:\\...\\sensevoice"               # 本地模型目录（留空自动找）
 # skydive_cmd = ["skydive", "run", "--text", "{text}"]  # skydive 升级适配器命令模板
+harness = "on"             # Harness 编排打点（off=不打印 [编排]/[编排汇总]，不写 trace）
+announce = "console"       # 播报出口（console=打印 [播报] … | off=静默）
+# trace_file = "logs/traces.jsonl"  # 编排 trace JSONL（留空：开日志写 <log-dir>/traces.jsonl）
 # stop_words = [...]       # 可选：覆盖内置停止词表
 ```
 
@@ -196,6 +232,7 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 - [x] 语音会话工作记忆（v0.10.0，add-session-working-memory）：进程内最近 5 轮任务+成败+动作摘要，接住「再大一点/换一个/刚才那个」
 - [x] 输入层细分 + 新 AI 接入（v0.11.0，split-input-layer）：`AsrChannel` 契约、dashscope 云端 / local SenseVoice 本地通道、planner 模型/网关可配置
 - [x] skydive 升级适配器（v0.12.0，add-skydive-executor-adapter）：`SkydiveExecutor` 命令模板可配、JSONL 事件/动作摘要、缺失安全降级 127
+- [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 
 ## License
 

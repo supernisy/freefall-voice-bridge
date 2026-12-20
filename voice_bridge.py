@@ -1,6 +1,6 @@
 """
 direct voice control bridge — 对着麦克风说话，直接驱动 freefall 执行。
-版本 0.12.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
+版本 0.13.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
 
 输入层细分（split-input-layer）：耳朵 = 可插拔 ASR 通道（asr_providers.py）
   - dashscope（默认）：Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
@@ -24,6 +24,8 @@ direct voice control bridge — 对着麦克风说话，直接驱动 freefall �
   - 执行器钩子（decouple-executor-port）：手眼经 executors.py 契约插拔（默认 freefall / 可换 skydive 升级适配器）
   - 输入层细分（split-input-layer）：ASR 通道契约（asr_providers.py）——dashscope 云端实时 / local 本地
       SenseVoice 离线；planner 模型与网关可配置（--planner-model / --planner-base-url / --planner-key-env）
+  - Harness 编排（add-harness-orchestration）：每句统一走「耳朵→闸门→声纹→记忆→执行→播报→落档」分段打点
+      （harness.py）→ 每轮 `[编排]` 一行 + 会话 `[编排汇总]` + 可选 JSONL trace；播报出口可插拔（--announce）
 
 用法：
   python voice_bridge.py                    # 真麦克风，真执行 (--live)
@@ -48,6 +50,7 @@ from executors import (EXECUTORS, get_executor, available as executors_available
 from asr_providers import (create as create_asr_channel,
                            available as asr_available,
                            DEFAULT_REALTIME_MODEL, DEFAULT_STT_MODEL)
+from harness import Harness, get_announcer, ANNOUNCE_NAMES
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREEFFALL_DIR = os.path.join(HERE, "src-freefall")
@@ -74,6 +77,11 @@ STOP_BUFFER_SEC = 0.4    # 层1 缓冲：检出后这么久无新内容才真刹
                          # 防「停下那个窗口」这种停顿刚好停在停字上的句子被抢刹）
 WAKE_PREFIX_FILLERS = ("嘿", "喂", "你好", "哈喽", "hi", "hey")  # 唤醒词前的语气词
 DEFAULT_WAKE = ("电脑",)   # 无 bridge.toml 且未传 --wake 时的内置唤醒词
+
+def _short_reason(text, limit=40):
+    """紧凑单行备注（去空白、截断）。"""
+    return " ".join(str(text or "").split())[:limit]
+
 
 def _has_stop_trigger(norm):
     """层2 触发条件：句子含「停」字或 stop（非精确停止词才值得花一次语义判定）。"""
@@ -310,6 +318,50 @@ class Bridge:
                 ttl_sec=getattr(args, "workmem_ttl", WORKMEM_TTL_SEC))
         else:
             self.workmem = None
+        # Harness 编排（add-harness-orchestration）：分段打点 + JSONL trace + 播报出口
+        # 同时兼容测试用 __new__ 构造（_harness/_announcer 惰性兜底）
+        self.harness = None
+        self.announcer = None
+        self._init_harness()
+
+    def _init_harness(self):
+        """建会话级编排器与播报器（args 缺字段时按默认 on/console，兼容旧桩）。"""
+        a = getattr(self, "args", None)
+        enabled = getattr(a, "harness", "on") != "off"
+        trace_path = getattr(a, "trace_file", None) or None
+        if not trace_path and not getattr(a, "no_log", True):
+            trace_path = os.path.join(getattr(a, "log_dir", "logs") or "logs", "traces.jsonl")
+        try:
+            self.harness = Harness(enabled=enabled, trace_path=trace_path)
+        except Exception:
+            self.harness = Harness(enabled=False)
+        try:
+            self.announcer = get_announcer(getattr(a, "announce", "console"))
+        except Exception:
+            self.announcer = get_announcer("console")
+
+    def _h(self):
+        if getattr(self, "harness", None) is None:
+            self._init_harness()
+        return self.harness
+
+    def _announcer_obj(self):
+        if getattr(self, "announcer", None) is None:
+            self._init_harness()
+        return self.announcer
+
+    def _announce(self, trace, text):
+        """播报阶段（broadcast，可插拔出口）：console 打印 [播报]、off 静默；记录到 trace。"""
+        with trace.stage("broadcast") as sp:
+            try:
+                spoken = self._announcer_obj().say(text)
+            except Exception:
+                spoken = ""
+            if spoken:
+                sp.note = spoken
+            else:
+                sp.status = "skip"
+                sp.note = "播报关闭"
 
     def _kws_open(self, now):
         """KWS 放行开窗：执行中（要听停止词）/ 任务后跟进窗口 / 唤醒命中后的拼接窗口。"""
@@ -469,11 +521,13 @@ class Bridge:
         return get_executor(self.args.executor).run(text, self)
 
     async def stop_task(self, reason):
+        """终止当前任务子进程；返回是否真的刹到了任务（供播报/编排判定）。"""
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
             print(f"  [刹车] {reason} → 已终止当前任务", flush=True)
-        else:
-            print(f"  [提示] {reason}（当前没有任务在执行）", flush=True)
+            return True
+        print(f"  [提示] {reason}（当前没有任务在执行）", flush=True)
+        return False
 
     async def _fake_busy(self, seconds):
         """测试模式：用真子进程（ping）假装任务执行中，供即时刹车离线端到端验证。"""
@@ -492,115 +546,182 @@ class Bridge:
         print(f"  [执行完] 假任务结束 | 耗时 {time.time()-t0:.1f}s", flush=True)
         return rc
 
-    async def _run_task(self, cleaned, src=""):
-        """执行一个已过闸门的任务（声纹门 → 口述记住 → 召回记忆 → 执行 → 落档）。
-        identity: owner（默认/声纹判主人或未注册）| guest（声纹判非主人 → 不执行且记忆零注入）"""
-        identity = "owner"
-        # 声纹门（提案 add-voiceprint-gate）：非主人语音丢弃，不执行。
-        # 只在麦克风模式且已注册时生效；停止词路径不经过这里（执行中刹车不受限，安全侧取舍）。
-        if self.args.vp and not self.args.wav and self.cur_utt_ready:
-            audio = np.concatenate(self.cur_utt).reshape(-1)
-            self.cur_utt_ready = False
-            try:
-                ok, sim, why = await asyncio.wait_for(
-                    asyncio.to_thread(vp_check, audio, self.vp_prof), 10)
-            except Exception as e:
-                ok, sim, why = True, 0.0, f"判定异常放行({type(e).__name__})"
-            self.vp_stat["checked"] += 1
-            if not ok:
-                identity = "guest"
-                self.vp_stat["blocked"] += 1
-                print(f"  [声纹] 非主人声音(sim={sim:.3f}, {why}) → 丢弃", flush=True)
-                return
-            if sim > 0:
-                print(f"  [声纹] 主人(sim={sim:.3f}, {why})", flush=True)
-        print(f"[听懂] {cleaned}", flush=True)
-        mem_on = self.args.mem != "off"
-        # 口述「记住…」：写座舱库 L1 偏好（author=user-direct），不执行桌面任务
-        if mem_on:
-            try:
-                res = await asyncio.to_thread(mem_try_remember, cleaned)
-            except Exception:
-                res = None
-            if res is not None:
-                ok_r, content = res
+    async def _run_task(self, cleaned, src="", trace=None):
+        """执行一个已过闸门的任务（声纹门 → 口述记住 → 召回记忆 → 执行 → 播报 → 落档）。
+        identity: owner（默认/声纹判主人或未注册）| guest（声纹判非主人 → 不执行且记忆零注入）
+        trace: Harness 本轮编排轨迹（未传则自建并自行收口，兼容直接单测调用）"""
+        own_trace = trace is None
+        if own_trace:
+            trace = self._h().begin(cleaned, src or "内部")
+        try:
+            identity = "owner"
+            # 声纹门（提案 add-voiceprint-gate）：非主人语音丢弃，不执行。
+            # 只在麦克风模式且已注册时生效；停止词路径不经过这里（执行中刹车不受限，安全侧取舍）。
+            if self.args.vp and not self.args.wav and self.cur_utt_ready:
+                audio = np.concatenate(self.cur_utt).reshape(-1)
+                self.cur_utt_ready = False
+                with trace.stage("voiceprint") as vsp:
+                    try:
+                        ok, sim, why = await asyncio.wait_for(
+                            asyncio.to_thread(vp_check, audio, self.vp_prof), 10)
+                    except Exception as e:
+                        ok, sim, why = True, 0.0, f"判定异常放行({type(e).__name__})"
+                    self.vp_stat["checked"] += 1
+                    if not ok:
+                        vsp.status = "blocked"
+                        vsp.note = f"非主人 sim={sim:.2f}"
+                    elif sim > 0:
+                        vsp.note = f"主人 sim={sim:.2f}"
+                    else:
+                        vsp.status = "skip"
+                        vsp.note = _short_reason(why)
+                if not ok:
+                    identity = "guest"
+                    self.vp_stat["blocked"] += 1
+                    print(f"  [声纹] 非主人声音(sim={sim:.3f}, {why}) → 丢弃", flush=True)
+                    trace.set_outcome("声纹拦截")
+                    return
+                if sim > 0:
+                    print(f"  [声纹] 主人(sim={sim:.3f}, {why})", flush=True)
+            print(f"[听懂] {cleaned}", flush=True)
+            mem_on = self.args.mem != "off"
+            # 记忆段：口述「记住…」写 L1 / 执行前召回 L1~L3(+L4) / 会话工作记忆打包
+            remember_res = None
+            mem_txt = ""
+            wm_txt = ""
+            with trace.stage("memory") as msp:
+                notes = []
+                did_mem = False
+                if mem_on:
+                    did_mem = True
+                    # 口述「记住…」：写座舱库 L1 偏好（author=user-direct），不执行桌面任务
+                    try:
+                        remember_res = await asyncio.to_thread(mem_try_remember, cleaned)
+                    except Exception:
+                        remember_res = None
+                    if remember_res is not None:
+                        msp.note = "口述记住"
+                if remember_res is None:
+                    # 执行前召回：座舱库 管家层 L1~L3 + 背景底库 L4（仅主人/显式意图/full），上云前控预算，失败静默
+                    if mem_on:
+                        try:
+                            mem_txt, meta = await asyncio.to_thread(mem_build, cleaned, self.args.mem, identity)
+                        except Exception:
+                            mem_txt, meta = "", {"count": 0, "desc": "异常降级"}
+                        if mem_txt:
+                            print(f"  [记忆] 命中 {meta['count']} 条({meta['desc']}):", flush=True)
+                            for ln in mem_txt.splitlines():
+                                print(f"    {ln[:110]}", flush=True)
+                            notes.append(f"召回{meta['count']}条")
+                        else:
+                            print(f"  [记忆] 无相关({meta.get('desc', '')})", flush=True)
+                            notes.append("无相关")
+                    # 会话工作记忆（add-session-working-memory）：最近几轮任务+动作摘要 → 指代锚点
+                    # 独立于 --mem 长期记忆；任何异常静默降级为空上下文
+                    if self.workmem is not None:
+                        try:
+                            prev_turns = self.workmem.recent()
+                            if prev_turns:
+                                wm_txt = self.workmem.build_context()
+                                if wm_txt:
+                                    print(f"  [工作记忆] 携带 {len(prev_turns)} 轮会话上下文"
+                                          f"（上一句：{prev_turns[-1].text[:30]}）", flush=True)
+                                    notes.append(f"上下文{len(prev_turns)}轮")
+                        except Exception:
+                            wm_txt = ""
+                    if notes:
+                        msp.note = " / ".join(notes)
+                    elif remember_res is None:
+                        msp.status = "skip"
+                        msp.note = "关闭" if (not did_mem and self.workmem is None) else "无命中"
+            if remember_res is not None:
+                ok_r, content = remember_res
                 self.last_end = time.time()
                 if ok_r:
                     print(f"  [记忆] 已记住偏好：{content}（座舱·L1，author=user-direct）", flush=True)
                 else:
                     print(f"  [记忆] 记住失败：{content}（写入座舱库被拒）", flush=True)
+                trace.set_outcome("已记住偏好" if ok_r else "记住失败")
+                self._announce(trace, f"记住啦：{content}" if ok_r else f"没记住：{content}")
                 print("[继续听...]", flush=True)
                 return
-        # 执行前召回：座舱库 管家层 L1~L3 + 背景底库 L4（仅主人/显式意图/full），上云前控预算，失败静默
-        mem_txt = ""
-        if mem_on:
-            try:
-                mem_txt, meta = await asyncio.to_thread(mem_build, cleaned, self.args.mem, identity)
-            except Exception:
-                mem_txt, meta = "", {"count": 0, "desc": "异常降级"}
+            parts = []
+            if wm_txt:
+                parts.append(wm_txt)
             if mem_txt:
-                print(f"  [记忆] 命中 {meta['count']} 条({meta['desc']}):", flush=True)
-                for ln in mem_txt.splitlines():
-                    print(f"    {ln[:110]}", flush=True)
+                parts.append(f"[相关记忆]\n{mem_txt}")
+            if parts:
+                task_text = "\n\n".join(parts + [f"[本次任务] {cleaned}"])
             else:
-                print(f"  [记忆] 无相关({meta.get('desc', '')})", flush=True)
-        # 会话工作记忆（add-session-working-memory）：最近几轮任务+动作摘要 → 指代锚点
-        # 独立于 --mem 长期记忆；任何异常静默降级为空上下文
-        wm_txt = ""
-        if self.workmem is not None:
+                task_text = cleaned
+            self.busy = True
+            self.t0 = time.time()
+            self.last_actions = []
             try:
-                prev_turns = self.workmem.recent()
-                if prev_turns:
-                    wm_txt = self.workmem.build_context()
-                    if wm_txt:
-                        print(f"  [工作记忆] 携带 {len(prev_turns)} 轮会话上下文"
-                              f"（上一句：{prev_turns[-1].text[:30]}）", flush=True)
-            except Exception:
-                wm_txt = ""
-        parts = []
-        if wm_txt:
-            parts.append(wm_txt)
-        if mem_txt:
-            parts.append(f"[相关记忆]\n{mem_txt}")
-        if parts:
-            task_text = "\n\n".join(parts + [f"[本次任务] {cleaned}"])
-        else:
-            task_text = cleaned
-        self.busy = True
-        self.t0 = time.time()
-        self.last_actions = []
-        try:
-            if self.args.fake_busy:
-                rc = await self._fake_busy(self.args.fake_busy)
-            else:
-                rc = await asyncio.to_thread(self.execute, task_text)
-        except Exception as e:
-            print(f"  [执行失败] {e}", flush=True)
-            rc = 1
+                with trace.stage("hand") as hsp:
+                    if self.args.fake_busy:
+                        rc = await self._fake_busy(self.args.fake_busy)
+                        hsp.note = f"假任务{self.args.fake_busy}s"
+                    else:
+                        rc = await asyncio.to_thread(self.execute, task_text)
+                        hsp.note = f"退出码 {rc}"
+            except Exception as e:
+                print(f"  [执行失败] {e}", flush=True)
+                rc = 1
+            finally:
+                elapsed = time.time() - self.t0
+                self.busy = False
+                self.last_end = time.time()
+                self.proc = None
+                while not self.q.empty():
+                    self.q.get_nowait()
+                acts = list(getattr(self, "last_actions", None) or [])
+                ok_task = rc == 0
+                trace.set_outcome("任务成功" if ok_task else "任务失败")
+                # 播报段：任务结果说给用户听（console 打印 / off 静默）
+                msg = (f"任务完成（耗时 {elapsed:.1f}s{'，动作 ' + str(len(acts)) + ' 条' if acts else ''}）"
+                       if ok_task else f"任务失败（退出码 {rc}，耗时 {elapsed:.1f}s）")
+                self._announce(trace, msg)
+                # 落档段：会话工作记忆 + 座舱 L3 经历
+                with trace.stage("persist") as psp:
+                    pnotes = []
+                    if self.workmem is not None:
+                        try:
+                            self.workmem.add(cleaned, ok_task, elapsed, actions=acts)
+                            print(f"  [工作记忆] 已记本轮（{'成功' if ok_task else '失败'}"
+                                  f"{'，动作 ' + str(len(acts)) + ' 条' if acts else ''}）", flush=True)
+                            pnotes.append("工作记忆")
+                        except Exception:
+                            pass
+                    if mem_on:
+                        try:
+                            if await asyncio.to_thread(mem_record_task, cleaned, ok_task, elapsed):
+                                print("  [记忆] 已落档(座舱·L3 经历, author=voice-bridge)", flush=True)
+                                pnotes.append("L3落档")
+                        except Exception:
+                            pass
+                    if pnotes:
+                        psp.note = "+".join(pnotes)
+                    else:
+                        psp.status = "skip"
+                        psp.note = "关闭"
+                print("[继续听...]", flush=True)
         finally:
-            elapsed = time.time() - self.t0
-            self.busy = False
-            self.last_end = time.time()
-            self.proc = None
-            while not self.q.empty():
-                self.q.get_nowait()
-            acts = list(getattr(self, "last_actions", None) or [])
-            # 会话工作记忆：记下本轮（话语+成败+耗时+动作摘要），供下一句指代
-            if self.workmem is not None:
-                try:
-                    self.workmem.add(cleaned, rc == 0, elapsed, actions=acts)
-                    print(f"  [工作记忆] 已记本轮（{'成功' if rc == 0 else '失败'}"
-                          f"{'，动作 ' + str(len(acts)) + ' 条' if acts else ''}）", flush=True)
-                except Exception:
-                    pass
-            # 执行后自动落档一条 L3 经历（座舱库 episodic；成功/失败都记）
-            if mem_on:
-                try:
-                    if await asyncio.to_thread(mem_record_task, cleaned, rc == 0, elapsed):
-                        print("  [记忆] 已落档(座舱·L3 经历, author=voice-bridge)", flush=True)
-                except Exception:
-                    pass
-            print("[继续听...]", flush=True)
+            if own_trace:
+                self._h().finish(trace)
+
+    async def _invoke_run_task(self, cleaned, src, trace):
+        """调用 _run_task；兼容测试桩把 _run_task 替换成旧签名 (cleaned, src) 的情况。"""
+        rt = self._run_task
+        try:
+            import inspect
+            params = inspect.signature(rt).parameters
+            accepts = "trace" in params or any(p.kind == p.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            accepts = True
+        if accepts:
+            return await rt(cleaned, src, trace=trace)
+        return await rt(cleaned, src)
 
     async def layer2_judge(self, text):
         """层2 语义判定：True=STOP（刹）/ False=CONTINUE（丢）。超时/失败回退精确匹配结果=不刹。"""
@@ -615,49 +736,95 @@ class Bridge:
             self.stat["sem_stop"] += 1
         return stop
 
-    async def on_sentence(self, text, src=""):
+    async def on_sentence(self, text, src="", ear_ms=None, ear_note=""):
+        """一句话的编排入口（语音 fire / 文字）：建轮次轨迹 → 闸门段 → 执行链路 → 收口打印 digest。"""
         wake = _wake_list(self.args.wake)
         norm = _norm_for_wake(text)
         tag = f" | {src}" if src else ""
-        # 唤醒词单独成句（「电脑」后停顿）：不当无效句丢弃，挂起等下一句拼接（词表任一词算）
-        if wake and not self.busy and strip_wake_prefix(norm, wake) in wake:
-            self.pending_wake = time.time()
-            print(f"\n[唤醒] 收到唤醒词，{WAKE_JOIN_SEC} 秒内说的下一句直接执行（自动拼接）…", flush=True)
-            return
-        # 拼接窗口内：任何有效话直接当指令（不用再喊唤醒词）
-        if (wake and not self.busy and self.pending_wake
-                and time.time() - self.pending_wake <= WAKE_JOIN_SEC):
-            self.pending_wake = None
-            cleaned = strip_wake(norm, wake)
-            if len(cleaned) < 2:
-                print("  [提示] 拼接窗口内没听到有效指令", flush=True)
-                return
-            print(f"\n[原文] {text}  <唤醒拼接{tag}>", flush=True)
-            await self._run_task(cleaned, src)
-            return
-        self.pending_wake = None  # 窗口过期或已有任务，恢复正常闸门
-        action, cleaned, why = gate(text, self.busy, self.last_end, wake)
-        print(f"\n[原文] {text}  <{why}{tag}>", flush=True)
-        trig = _has_stop_trigger(norm)
-        if action == "ignore":
-            # busy 中含停字但非精确停止词 → 层2 语义判定（精确停止词已在 gate 里刹过）
-            if self.busy and trig and self.args.stop_instant:
-                if await self.layer2_judge(text):
-                    await self.stop_task("层2判定 STOP")
+        trace = self._h().begin(text, src or "内部", ear_ms=ear_ms, ear_note=ear_note)
+        run_args = None
+        try:
+            async with trace.stage("gate") as gsp:
+                # 唤醒词单独成句（「电脑」后停顿）：不当无效句丢弃，挂起等下一句拼接（词表任一词算）
+                if wake and not self.busy and strip_wake_prefix(norm, wake) in wake:
+                    self.pending_wake = time.time()
+                    gsp.status = "skip"
+                    gsp.note = "唤醒词挂起"
+                    trace.set_outcome("唤醒挂起")
+                    print(f"\n[唤醒] 收到唤醒词，{WAKE_JOIN_SEC} 秒内说的下一句直接执行（自动拼接）…", flush=True)
+                    return
+                # 拼接窗口内：任何有效话直接当指令（不用再喊唤醒词）
+                if (wake and not self.busy and self.pending_wake
+                        and time.time() - self.pending_wake <= WAKE_JOIN_SEC):
+                    self.pending_wake = None
+                    cleaned = strip_wake(norm, wake)
+                    if len(cleaned) < 2:
+                        gsp.status = "drop"
+                        gsp.note = "拼接无效"
+                        trace.set_outcome("拼接无效")
+                        print("  [提示] 拼接窗口内没听到有效指令", flush=True)
+                        return
+                    gsp.note = "唤醒拼接"
+                    print(f"\n[原文] {text}  <唤醒拼接{tag}>", flush=True)
+                    run_args = (cleaned, src)
                 else:
-                    print("  [层2] CONTINUE → 丢弃不执行", flush=True)
-            return  # 其余快速丢弃，不消耗任何模型调用
-        if action == "stop":
-            await self.stop_task(cleaned)
-            return
-        # task：跟进窗口/无唤醒门模式下，含停字的句子先过层2，防「停下来看看菜单」被当任务执行
-        if trig and self.args.stop_instant and not why.startswith("唤醒"):
-            if await self.layer2_judge(text):
-                await self.stop_task("层2判定 STOP")
-                return
-            print("  [层2] CONTINUE → 丢弃不执行", flush=True)
-            return
-        await self._run_task(cleaned, src)
+                    self.pending_wake = None  # 窗口过期或已有任务，恢复正常闸门
+                    action, cleaned, why = gate(text, self.busy, self.last_end, wake)
+                    print(f"\n[原文] {text}  <{why}{tag}>", flush=True)
+                    trig = _has_stop_trigger(norm)
+                    if action == "ignore":
+                        # busy 中含停字但非精确停止词 → 层2 语义判定（精确停止词已在 gate 里刹过）
+                        if self.busy and trig and self.args.stop_instant:
+                            gsp.note = "执行中含停→层2"
+                            if await self.layer2_judge(text):
+                                gsp.note = "层2 STOP"
+                                killed = await self.stop_task("层2判定 STOP")
+                                trace.set_outcome("层2判停")
+                                if killed:
+                                    self._announce(trace, "已停止任务")
+                            else:
+                                gsp.note = "层2 CONTINUE"
+                                print("  [层2] CONTINUE → 丢弃不执行", flush=True)
+                                trace.set_outcome("丢弃·层2 CONTINUE")
+                        else:
+                            gsp.status = "drop"
+                            gsp.note = why
+                            if why == "任务执行中":
+                                trace.set_outcome("丢弃·执行中")
+                            elif why.startswith("未唤醒"):
+                                trace.set_outcome("丢弃·未唤醒")
+                            else:
+                                trace.set_outcome("丢弃·" + why)
+                        return  # 其余快速丢弃，不消耗任何模型调用
+                    if action == "stop":
+                        gsp.note = f"停止词：{cleaned or why}"
+                        killed = await self.stop_task(cleaned)
+                        trace.set_outcome("停止任务" if killed else "停止（无任务）")
+                        if killed:
+                            self._announce(trace, "已停止任务")
+                        return
+                    # task：跟进窗口/无唤醒门模式下，含停字的句子先过层2，防「停下来看看菜单」被当任务执行
+                    if trig and self.args.stop_instant and not why.startswith("唤醒"):
+                        gsp.note = "含停字→层2"
+                        if await self.layer2_judge(text):
+                            gsp.note = "层2 STOP"
+                            killed = await self.stop_task("层2判定 STOP")
+                            trace.set_outcome("层2判停")
+                            if killed:
+                                self._announce(trace, "已停止任务")
+                        else:
+                            gsp.note = "层2 CONTINUE"
+                            print("  [层2] CONTINUE → 丢弃不执行", flush=True)
+                            trace.set_outcome("丢弃·层2 CONTINUE")
+                        return
+                    gsp.note = why
+                    run_args = (cleaned, src)
+            if run_args:
+                await self._invoke_run_task(run_args[0], run_args[1], trace)
+                if not trace.outcome:
+                    trace.set_outcome("任务结束")
+        finally:
+            self._h().finish(trace)
 
     def _print_runtime_banner(self):
         """执行器 + 记忆档位横幅（语音模式与文字模式共用，口径一致）。"""
@@ -734,7 +901,13 @@ class Bridge:
                 self.kws_why = f"{type(e).__name__}: {e}"
         # 文字输入模式：不连实时语音、不开麦克风，直接打字走完整闸门→记忆→执行器链路
         if text_mode:
-            await self._run_text()
+            try:
+                await self._run_text()
+            finally:
+                try:
+                    self._h().finish_session()
+                except Exception:
+                    pass
             return
         # 输入层细分：耳朵 = ASR 通道（dashscope 云端实时 / local 本地 SenseVoice 离线）
         channel = build_asr_channel(self.args)
@@ -804,20 +977,25 @@ class Bridge:
         instant_word = None
         fired_src = None      # 上次触发来源（"静默"/"completed"/"即时刹车"）：续传撤销只认静默
         last_fired_text = ""  # 上次触发的文本：delta 续传以其为前缀 → 是半句，撤销 fired 等整句
+        ear_start = None      # 耳朵段起点（speech_started 或首个 delta）：实测收句耗时写 trace 的 ear 段
 
         def spawn_fire(text, src):
             """fire 必须后台化：任务执行 8s 期间 recv 循环若内联 await fire 会被堵死，
             delta 全部迟到，层1 快路永远看不到执行中的语音（离线测试实证）。"""
-            nonlocal fired, stop_pending, current, fire_tasks, fired_src, last_fired_text
+            nonlocal fired, stop_pending, current, fire_tasks, fired_src, last_fired_text, ear_start
+            ear_ms = None
+            if ear_start is not None:
+                ear_ms = (time.perf_counter() - ear_start) * 1000.0
+                ear_start = None
             fired = True
             fired_src = src
             last_fired_text = text
             stop_pending = False
             current = ""
-            t = asyncio.create_task(fire(text, src))
+            t = asyncio.create_task(fire(text, src, ear_ms))
             fire_tasks.append(t)
 
-        async def fire(text, src):
+        async def fire(text, src, ear_ms=None):
             try:
                 # 执行中/收尾期开始的句子：转写完成事件往往拖到任务结束后才到，
                 # 不过滤会被跟进窗口放行成新任务（实测「等人要赔偿」事故）。
@@ -828,13 +1006,22 @@ class Bridge:
                                       self.args.wake) if self.args.wake else _norm_for_wake(text)
                     comp = re.sub(r"(.)\1+", r"\1", bare)
                     if bare in STOP_WORDS or comp in STOP_WORDS:
-                        await self.on_sentence(text, src)  # 停止词放行
+                        await self.on_sentence(text, src, ear_ms=ear_ms)  # 停止词放行
                     elif self.args.stop_instant and _has_stop_trigger(bare):
-                        await self.on_sentence(text, src)  # 含停字 → 层2 语义判定
+                        await self.on_sentence(text, src, ear_ms=ear_ms)  # 含停字 → 层2 语义判定
                     else:
                         print(f"  [过滤] 任务期间听到的话不执行: {text[:40]}", flush=True)
+                        h = self._h()
+                        tr = h.begin(text, src or "内部", ear_ms=ear_ms, ear_note="收句·过滤")
+                        try:
+                            with tr.stage("gate") as gsp:
+                                gsp.status = "drop"
+                                gsp.note = "执行中过滤"
+                                tr.set_outcome("过滤·任务期间")
+                        finally:
+                            h.finish(tr)
                     return
-                await self.on_sentence(text, src)
+                await self.on_sentence(text, src, ear_ms=ear_ms)
             except Exception as e:
                 print(f"  [fire异常] {type(e).__name__}: {e}", flush=True)
 
@@ -896,6 +1083,8 @@ class Bridge:
                             # → 撤销 fired 等累积整句（实测 TTS 逗号停顿触发；不撤销后半句永远丢）
                             fired = False
                             fired_src = None
+                        if not fired and ear_start is None:
+                            ear_start = time.perf_counter()  # 句首第一个 delta = 开始听
                         current = d
                         last_delta_t = time.time()
                         print(f"\r  [听…] {d[-60:]}", end="", flush=True)  # 实时滚字
@@ -917,12 +1106,15 @@ class Bridge:
                     d = ev.get("text") or ""
                     after_completed = True  # 之后的新 delta 属于下一句
                     if d and not fired:
+                        if ear_start is None:
+                            ear_start = time.perf_counter()
                         print(flush=True)
                         spawn_fire(d, "completed")
                 elif t == "speech_started":
                     fired = False; current = ""; stop_pending = False  # 新句开始，重置
                     after_completed = False
                     instant_t = None
+                    ear_start = time.perf_counter()  # 新句开始计时（耳朵段）
                     self.tainted = self.busy  # 句子开始于任务执行期间 → 打污染标
                 elif t == "speech_stopped":
                     stop_pending = True  # VAD 判定说完，进入静默判定（层1 真刹也等这个）
@@ -953,6 +1145,10 @@ class Bridge:
                       f"本地拦截未上云 {k['blocked_sec']:.1f}s（VAD 拦截另计 {self.skipped_sec:.1f}s）", flush=True)
             try:
                 await channel.close()
+            except Exception:
+                pass
+            try:
+                self._h().finish_session()
             except Exception:
                 pass
 
@@ -1093,6 +1289,18 @@ def apply_settings(args, cfg):
     # skydive 升级适配器命令模板（可选；缺省用默认 CLI 契约）
     if getattr(args, "skydive_cmd", None) is None:
         args.skydive_cmd = cfg.get("skydive_cmd")
+    # Harness 编排（add-harness-orchestration）：on|off（默认 on）+ 播报出口 + trace 文件
+    hv = getattr(args, "harness", None)
+    if hv is None:
+        hv = cfg.get("harness", "on")
+    args.harness = "off" if str(hv).strip().lower() in ("off", "false", "0", "no", "关") else "on"
+    an = getattr(args, "announce", None)
+    if an is None:
+        an = cfg.get("announce", "console")
+    an = str(an).strip().lower()
+    args.announce = an if an in ANNOUNCE_NAMES else "console"
+    if getattr(args, "trace_file", None) is None:
+        args.trace_file = cfg.get("trace_file") or None
     return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
             "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
             "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi, "mem": args.mem,
@@ -1101,7 +1309,8 @@ def apply_settings(args, cfg):
             "asr": args.asr, "asr_model": args.asr_model,
             "realtime_model": args.realtime_model, "stt_model": args.stt_model,
             "planner_model": PLANNER_MODEL, "planner_base_url": PLANNER_BASE_URL,
-            "planner_key_env": PLANNER_KEY_ENV, "skydive_cmd": args.skydive_cmd}
+            "planner_key_env": PLANNER_KEY_ENV, "skydive_cmd": args.skydive_cmd,
+            "harness": args.harness, "announce": args.announce, "trace_file": args.trace_file}
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1160,6 +1369,12 @@ def main():
                     help="规划模型 OpenAI 兼容网关(默认 bridge.toml 或 Token Plan 兼容模式)")
     ap.add_argument("--planner-key-env", default=None,
                     help="规划模型 API key 的环境变量名(默认 TOKEN_PLAN_API_KEY)")
+    ap.add_argument("--harness", choices=("on", "off"), default=None,
+                    help="Harness 编排打点(默认 bridge.toml 或 on)：每轮 [编排] + 会话 [编排汇总] + JSONL trace；off 关闭")
+    ap.add_argument("--announce", choices=("console", "off"), default=None,
+                    help="播报出口(默认 bridge.toml 或 console)：结果说给用户听；off 静默")
+    ap.add_argument("--trace-file", default=None,
+                    help="编排 trace JSONL 路径(默认：开日志时写 <log-dir>/traces.jsonl；--no-log 则不写)")
     ap.add_argument("--no-log", action="store_true", help="关闭会话日志落盘")
     ap.add_argument("--log-dir", default=os.path.join(HERE, "logs"), help="会话日志目录(默认 ./logs)")
     args = ap.parse_args()
@@ -1181,7 +1396,8 @@ def main():
               f"vad_thr={eff['vad_thr']} kws={eff['kws']} roi={eff['roi']} mem={eff['mem']} "
               f"asr={eff['asr']} planner={eff['planner_model']} "
               f"workmem={eff['workmem']}({eff['workmem_turns']}轮/{eff['workmem_ttl']:.0f}s) "
-              f"executor={eff['executor']} 停止词={eff['stop_words']}个", flush=True)
+              f"executor={eff['executor']} harness={eff['harness']} announce={eff['announce']} "
+              f"停止词={eff['stop_words']}个", flush=True)
     try:
         asyncio.run(Bridge(args).run())
         print("[退出] 会话正常结束")

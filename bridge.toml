@@ -67,3 +67,12 @@ workmem = "on"
 workmem_turns = 5
 # 每轮有效期秒（过期自动丢弃，默认 300）
 workmem_ttl_sec = 300
+
+# Harness 编排（add-harness-orchestration）：分段打点 + 播报出口 + JSONL trace
+#   harness = "on"：每轮打印 [编排] 一行（耳朵/闸门/声纹/记忆/执行/播报/落档 各段耗时）、
+#                   会话结束打印 [编排汇总]（avg/p95）；off = 完全关闭（不打印、不写 trace）
+harness = "on"
+# 播报出口：console = 打印 [播报] …（任务完成/失败、记住啦、已停止任务）；off = 静默
+announce = "console"
+# 编排 trace JSONL 路径（可选；留空时开日志则写 <log-dir>/traces.jsonl，--no-log 不写）
+# trace_file = "logs/traces.jsonl"
