@@ -277,10 +277,10 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 
 需求以 OpenSpec 提案管理，实时进度见 [STATUS.md](STATUS.md)：
 
-- [x] `add-immediate-stop-brake` — 停止词即时刹车两层判定：正则快路（400ms 缓冲）+ 语义慢路（{STOP|CONTINUE}）✅ v0.2.0
-- [x] `add-voiceprint-gate` — 本地声纹门（resemblyzer）：区分说话人，只听主人的 ✅ v0.3.0（待真人注册复核）
-- [x] `multi-wake-config` — 多唤醒词 + bridge.toml 配置化 ✅（待归档）
-- [x] `add-local-kws-wake` — 本地关键词唤醒（sherpa-onnx KWS，唤醒词音频不出本地）✅ v0.5.0
+- [x] `add-immediate-stop-brake` — 停止词即时刹车两层判定：正则快路（400ms 缓冲）+ 语义慢路（{STOP|CONTINUE}）✅ v0.2.0（2026-12-21 真麦实测：执行中说「停止」立即终止）
+- [x] `add-voiceprint-gate` — 本地声纹门（resemblyzer）：区分说话人，只听主人的 ✅ v0.3.0（2026-12-21 真麦注册 + 实测通过）
+- [x] `multi-wake-config` — 多唤醒词 + bridge.toml 配置化 ✅ v0.4.0
+- [x] `add-local-kws-wake` — 本地关键词唤醒（sherpa-onnx KWS，唤醒词音频不出本地）✅ v0.5.0（2026-12-21 真麦实测：喊「电脑」本地命中）
 - [x] `add-roi-crop-vision` — inspect ROI 裁剪省 vision token（实测图像 token -66.2%）✅ v0.6.0
 - [x] `add-test-run-logs` — 测试过程日志留存：每次会话自动落盘完整决策链 ✅ v0.2.0
 - [x] 座舱管家记忆（v0.7.0，memory-source-policy）：座舱库自包含（管家层 L1~L3 + 背景底库 L4：个人库 741 条不蒸馏副本已迁入，两库分开维护不互通）+ 声纹身份过滤 + 预算/标签/意图控制，`--mem auto`（默认）

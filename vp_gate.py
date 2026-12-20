@@ -60,6 +60,20 @@ def embed(audio_f32, sr=SR):
     return _get_encoder().embed_utterance(preprocess_wav(a))
 
 
+def warmup():
+    """预热：提前做掉 torch/librosa 导入 + 模型加载 + 首次 embed 的一次性开销
+    （真麦实测冷启动首次声纹判定要 5~10s，会把「说指令→马上说停」拖成误判无任务）。
+    在桥启动时后台线程调用一次；失败静默（check 仍会走放行）。返回是否成功。"""
+    try:
+        from resemblyzer import preprocess_wav
+        rng = np.random.default_rng(0)
+        dummy = (rng.standard_normal(SR) * 0.05).astype(np.float32)  # 非静音，走完整预处理
+        _get_encoder().embed_utterance(preprocess_wav(dummy))
+        return True
+    except Exception:
+        return False
+
+
 def check(audio_f32, sr=SR, profile=None):
     """声纹判定。返回 (pass: bool, sim: float, reason: str)。
     模型不可用/段太短/无档案 → 放行（宁可多听，不能把主人锁死）。"""

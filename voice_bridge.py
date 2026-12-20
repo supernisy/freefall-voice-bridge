@@ -45,7 +45,7 @@ import argparse, asyncio, glob, json, os, re, subprocess, sys, traceback, urllib
 from collections import deque
 import numpy as np
 import sounddevice as sd
-from vp_gate import load_profile, check as vp_check  # 声纹门（resemblyzer 懒加载，不拖启动）
+from vp_gate import load_profile, warmup as vp_warmup, check as vp_check  # 声纹门（resemblyzer 懒加载，不拖启动）
 from cabin_memory import (build_memory as mem_build, record_task as mem_record_task,
                           try_remember as mem_try_remember)
 from session_memory import WorkingMemory, WORKMEM_TURNS, WORKMEM_TTL_SEC
@@ -301,6 +301,8 @@ class Bridge:
         self.cur_utt_ready = False
         self.vp_prof = None        # 声纹档案（run 时懒加载）
         self.vp_stat = {"checked": 0, "blocked": 0}
+        self._prep_cancel = None   # 待执行阶段（已过闸门、尚未进 hand）的取消信号：这期间说「停」也能刹
+        self._vp_warm_task = None  # 声纹模型后台预热任务
         self._wav_done_t = None  # 分段喂入完成时刻（收尾退出判定）
         # VAD 状态
         self.speaking = False
@@ -543,7 +545,9 @@ class Bridge:
             elif now - self.last_loud > VAD_RELEASE:
                 self.speaking = False
                 self.preroll.clear()
-                self.cur_utt_ready = len(self.cur_utt) >= int(SR * 0.5)
+                # 注意：cur_utt 是帧块列表（每块几十 ms），就绪要按「样本数」判 ≥0.5s，
+                # 不能按 len(cur_utt)（块数永远到不了 8000，声纹门会被静默跳过——2026-12-20 真麦实测抓到）
+                self.cur_utt_ready = sum(len(x) for x in self.cur_utt) >= int(SR * 0.5)
                 extra = f" / KWS拦截 {self.kws_stat['blocked_sec']:.1f}s" if self.kws_active else ""
                 print(f"  [VAD] 静音停推（本次推 {self.pushed_sec:.1f}s / 本地拦截 {self.skipped_sec:.1f}s{extra}）", flush=True)
         else:
@@ -624,30 +628,49 @@ class Bridge:
         return get_executor(self.args.executor).run(text, self)
 
     async def stop_task(self, reason):
-        """终止当前任务子进程；返回是否真的刹到了任务（供播报/编排判定）。"""
+        """终止当前任务子进程；返回是否真的刹到了任务（供播报/编排判定）。
+        待执行阶段（声纹判定/记忆召回中，尚未进 hand）说「停」→ 置取消信号，_run_task 检查后不执行。"""
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
             print(f"  [刹车] {reason} → 已终止当前任务", flush=True)
+            return True
+        prep = getattr(self, "_prep_cancel", None)
+        if prep is not None and not prep.is_set():
+            prep.set()
+            print(f"  [刹车] {reason} → 已取消待执行任务", flush=True)
             return True
         print(f"  [提示] {reason}（当前没有任务在执行）", flush=True)
         return False
 
     async def _fake_busy(self, seconds):
-        """测试模式：用真子进程（ping）假装任务执行中，供即时刹车离线端到端验证。"""
+        """测试模式：用真子进程（ping）假装任务执行中，供即时刹车离线端到端验证。
+        等子进程真正退出（被 stop_task kill 会立刻醒来，退出码非 0 → 任务失败），
+        与真执行器被 kill 的行为一致；此前用 sleep 会把刹车后的收尾拖满全程还报「任务成功」。"""
         print(f"  [执行中] 假任务占位 {seconds}s（--fake-busy 测试模式）", flush=True)
         p = subprocess.Popen(["ping", "-n", str(seconds + 1), "127.0.0.1"],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.proc = p
         t0 = time.time()
+        rc = 0
         try:
-            await asyncio.sleep(seconds)
-            rc = 0
+            rc = await asyncio.to_thread(p.wait)
         finally:
             if p.poll() is None:
                 p.kill()
             self.proc = None
-        print(f"  [执行完] 假任务结束 | 耗时 {time.time()-t0:.1f}s", flush=True)
+        print(f"  [执行完] 假任务结束{'（被刹车终止）' if rc != 0 else ''} | 耗时 {time.time()-t0:.1f}s", flush=True)
         return rc
+
+    async def _warm_voiceprint(self):
+        """后台预热声纹模型（torch/librosa 导入 + 模型加载首次 5~10s），
+        避免第一句指令卡在声纹段、用户这期间说「停」被当成无任务可刹。"""
+        t0 = time.time()
+        try:
+            ok = await asyncio.to_thread(vp_warmup)
+            if ok:
+                print(f"[声纹] 模型已预热（{time.time() - t0:.1f}s）", flush=True)
+        except Exception:
+            pass
 
     async def _run_task(self, cleaned, src="", trace=None):
         """执行一个已过闸门的任务（声纹门 → 口述记住 → 召回记忆 → 执行 → 播报 → 落档）。
@@ -656,6 +679,8 @@ class Bridge:
         own_trace = trace is None
         if own_trace:
             trace = self._h().begin(cleaned, src or "内部")
+        prep = asyncio.Event()          # 本任务的待执行取消信号（进 hand 前有效）
+        self._prep_cancel = prep
         try:
             identity = "owner"
             # 声纹门（提案 add-voiceprint-gate）：非主人语音丢弃，不执行。
@@ -666,7 +691,7 @@ class Bridge:
                 with trace.stage("voiceprint") as vsp:
                     try:
                         ok, sim, why = await asyncio.wait_for(
-                            asyncio.to_thread(vp_check, audio, self.vp_prof), 10)
+                            asyncio.to_thread(vp_check, audio, profile=self.vp_prof), 10)
                     except Exception as e:
                         ok, sim, why = True, 0.0, f"判定异常放行({type(e).__name__})"
                     self.vp_stat["checked"] += 1
@@ -686,6 +711,10 @@ class Bridge:
                     return
                 if sim > 0:
                     print(f"  [声纹] 主人(sim={sim:.3f}, {why})", flush=True)
+            if prep.is_set():  # 声纹判定期间听到「停」→ 不进执行，直接收口
+                trace.set_outcome("已取消（待执行）")
+                print("  [提示] 已取消待执行任务（尚未开始执行）", flush=True)
+                return
             print(f"[听懂] {cleaned}", flush=True)
             mem_on = self.args.mem != "off"
             # 记忆段：口述「记住…」写 L1 / 执行前召回 L1~L3(+L4) / 会话工作记忆打包
@@ -757,7 +786,12 @@ class Bridge:
                 task_text = "\n\n".join(parts + [f"[本次任务] {cleaned}"])
             else:
                 task_text = cleaned
+            if prep.is_set():  # 记忆召回期间听到「停」→ 同样不进执行
+                trace.set_outcome("已取消（待执行）")
+                print("  [提示] 已取消待执行任务（尚未开始执行）", flush=True)
+                return
             self.busy = True
+            self._prep_cancel = None  # 进 hand 后改由 proc.kill 制动，不再走待执行取消
             self.t0 = time.time()
             self.last_actions = []
             try:
@@ -810,6 +844,8 @@ class Bridge:
                         psp.note = "关闭"
                 print("[继续听...]", flush=True)
         finally:
+            if self._prep_cancel is prep:
+                self._prep_cancel = None
             if own_trace:
                 self._h().finish(trace)
 
@@ -994,6 +1030,7 @@ class Bridge:
                     self.vp_prof["threshold"] = self.args.vp_thr
                 print(f"[声纹] 门已开 阈值={self.vp_prof['threshold']:.2f} "
                       f"(注册于 {self.vp_prof.get('enrolled_at')}; --no-vp 关闭)", flush=True)
+                self._vp_warm_task = asyncio.create_task(self._warm_voiceprint())
         # 座舱记忆（memory-source-policy）：默认 auto；座舱库自包含（管家 L1~L3 + 背景底库 L4），只读本机座舱库
         # 本地 KWS 唤醒门（add-local-kws-wake）：唤醒词音频本地检测命中才推流上云
         wakes0 = _wake_list(self.args.wake)
@@ -1094,6 +1131,7 @@ class Bridge:
             """fire 必须后台化：任务执行 8s 期间 recv 循环若内联 await fire 会被堵死，
             delta 全部迟到，层1 快路永远看不到执行中的语音（离线测试实证）。"""
             nonlocal fired, stop_pending, current, fire_tasks, fired_src, last_fired_text, ear_start
+            nonlocal instant_t, instant_word
             ear_ms = None
             if ear_start is not None:
                 ear_ms = (time.perf_counter() - ear_start) * 1000.0
@@ -1103,6 +1141,8 @@ class Bridge:
             last_fired_text = text
             stop_pending = False
             current = ""
+            instant_t = None          # 本句已触发（如 completed 先到）：撤销即时刹车候选，避免 0.4s 后再空触发一轮
+            instant_word = None
             t = asyncio.create_task(fire(text, src, ear_ms))
             fire_tasks.append(t)
 

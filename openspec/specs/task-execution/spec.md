@@ -48,3 +48,38 @@
 #### Scenario: 换手零改语音层
 - **WHEN** `--executor skydive --skydive-cmd "<python> fake_skydive.py run --text {text}"` 经文字座舱执行「电脑，帮我看下」
 - **THEN** 闸门剥唤醒词后任务文本进 argv，JSON 动作/结果事件流式输出，`bridge.last_actions` 取最后 3 条动作并由工作记忆记录 `已记本轮（成功，动作 3 条）`
+
+### Requirement: ROI 裁剪送视觉
+- MUST：本节条目为强制约束。
+- planner 上轮输出 inspect 区域时，本轮截图裁 ROI 送模型（与全屏基线同像素密度、长边封顶 1280 不放大）+ 320 宽全屏缩略图兜底（user 文本说明图序与坐标空间）
+- ROI 以虚拟子显示区域接入（帧几何改为 inspect 子区域），命令坐标/点击映射原生按 ROI 坐标工作；ROI 内 inspect 可嵌套；inspect 区域面积占全屏 > 60% 或过小不启用
+- 连续 2 轮未命中（本轮无动作 / 重复动作被跳过 / 回复找不到目标）自动回退全屏；`--roi off` 关闭（`bridge.toml roi`）
+- 默认开关以实测结论为准（token 降幅与成功率双达标才默认开启）：实测图像 token -66.2%（ROI 600x400+缩略图，全屏≈882→298）、5 轮任务总输入 -14.6%、成功率 5/5 不变 → 默认开启
+
+#### Scenario: 长任务省 token
+- **WHEN** 8 轮长任务且 planner 持续框定工作区域
+- **THEN** 每轮视觉输入为 ROI+缩略图，token 显著低于全屏基线且任务成功
+
+#### Scenario: 未命中自动回退
+- **WHEN** ROI 视图下 planner 连续 2 轮未产出有效动作（找不到目标/空转/重复被跳过）
+- **THEN** 自动回退全屏，下一轮按 1280 长边截图继续任务
+
+#### Scenario: 关闭开关
+- **WHEN** 启动参数 `--roi off` 或 `bridge.toml roi = "off"`
+- **THEN** 每轮全屏截图送视觉（与旧版一致），仅打印用量基线日志
+
+### Requirement: 执行器插拔契约
+- MUST：本节条目为强制约束。
+- 「手眼」执行器经 `executors.py` 契约接入，与座舱层（耳朵/闸门/声纹/刹车/记忆/播报）解耦；座舱层只调用 `Executor.run(text, bridge) -> int`
+- 每个执行器声明 `name` 与 `capabilities`（如 `stdout.events`/`roi`/`screenshot.max_edge`/`dry_run`），经 `@register` 注册
+- 选择优先级：`--executor` > `bridge.toml executor` > 默认 `freefall`；未知执行器启动即报错并列出可用项
+- 执行期间必须把子进程句柄挂到 `bridge.proc`（刹车 kill 依赖），结束清 `None`；执行器专属依赖（ROI hook、截图档位、模型参数）收进适配器内部
+- 替换路径：新增 `Executor` 子类并注册 + 配置切换即可；验收套件 = `regress_wav.py` + `--wav-mic` 端到端场景集
+
+#### Scenario: 默认 freefall 不变
+- **WHEN** 默认配置启动并执行语音任务
+- **THEN** `[执行器] freefall` 生效，行为与旧版一致（ROI hook、dry-run/live 参数、流式输出、刹车可 kill）
+
+#### Scenario: 换手零改语音层
+- **WHEN** 注册新执行器（如未来的 `skydive`）并把 `executor` 配成它
+- **THEN** 闸门/声纹/记忆/刹车/LMR 全链路照常，仅执行任务一段由新适配器驱动

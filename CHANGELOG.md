@@ -25,6 +25,7 @@
 - 测试基建：`--fake-busy` 假任务占位、`--wav`/`--wav2` 分段接力喂入（离线复现"执行中说话"）、`run_test.py`/`regress_wav.py` 回归脚本、TTS 合成测试语料、`test_voiceprint_offline.py` 声纹分离度验证、`test_config_wake.py` 配置/词表单测 32 项
 
 ### Fixed
+- 真麦巡检（2026-12-21，声纹门 + 停止刹车 + 本地 KWS 全链路）：① 声纹旁路就绪 `cur_utt_ready` 原按帧块数 `len(cur_utt) >= 8000` 判断，永远为 False → 声纹门被静默跳过；改按样本数（≥0.5s）。② `_run_task` 调 `vp_check(audio, self.vp_prof)` 位置传参把档案 dict 塞进 `sr` → 首次真麦即 `TypeError` 被「异常放行」吞掉；改 `profile=` 关键字传参（`test_voiceprint_gate.py` 假函数同步真实签名守卫）。③ 声纹冷启动（torch/librosa 导入+模型加载）首次 5~10s，期间 `busy=False`，用户 3s 后说「停止」被判「当前没有任务在执行」随后任务照跑；新增 `vp_gate.warmup()` + 启动后台 `_warm_voiceprint()` 预热（实测 3.8~8.4s，判定落到 10~24ms）；并加待执行取消 `_prep_cancel`：声纹/记忆判定中听到「停」→ `stop_task` 置取消 → `_run_task` 不进 hand，编排记 `已取消（待执行）`。④ `--fake-busy` 占位用 `asyncio.sleep` 而非等子进程：刹车 kill 后仍睡满 30s 并播报「任务完成/任务成功」；改 `await p.wait()`，被刹即返回非 0 → `[执行完] 假任务结束（被刹车终止）` + `任务失败`。⑤ `spawn_fire` 未清即时刹车候选：`completed` 已处理「停止」后 0.4s 又用空文本触发一轮 `[原文]  <太短 | 即时刹车>`；改触发时清 `instant_t/instant_word`。⑥ `test_voiceprint_offline.py` 直接写 `~/.freefall-bridge/voiceprint.npz` 覆盖主人真实档案；改临时目录隔离（真实档案由 5 段注册录音还原并校验哈希不变）。新增 `test_voiceprint_gate.py` 25/25；真麦终验：「电脑，打开记事本」→ `[声纹] 主人 sim=0.719 (10ms)` → 假任务 30s → 说「停止」→ `[刹车] 已终止当前任务` → 2.5s 收尾 `任务失败（退出码 1）`
 - VAD 静音释放 0.6s → 0.85s：须大于云端 `server_vad` silence 700ms，否则云端收不到说话结束、completed 不来且句末字被截（唤醒端到端实测「记事本」丢尾字）
 - 流式 delta 延迟抖动抢跑：ASR 分片空档大于静默阈值时半句被提前触发，且续传 delta（累积前缀）因 fired 卡死被整句吞掉——静默触发后收到去标点前缀续传即撤销 fired 等整句到齐；wav 回放静默阈值 1.2→2.2s（ASR 分片实测 1.6-1.8s 空档，mic 模式仍 1.2s 且有 VAD 门控）
 - fire() 内联 await 堵死 recv 循环：任务执行期间转写事件全部迟到，停止词判定被拖到任务结束后（改后台任务化，delta 执行期间持续流入）
@@ -33,7 +34,7 @@
 - wav 模式句边界丢失：speech_started/stopped 边界事件全模式启用；completed 后新 delta 视为新句
 
 ### Planned（已立项提案，进度见 STATUS.md）
-- 后续路线（未立项）：座舱↔个人记忆显式搬运（走显式复制/导入，如 `seed_cabin.py`，不做自动同步）；更多 TTS 提供方（GPT-SoVITS / CosyVoice 等，契约已留）；播报中非停词新指令直接中断并执行
+- 后续路线（未立项）：**眼睛**——摄像头看人（在场/身份/注意力/表情）+ 看页面（环境画面与屏幕截图一起进视觉，当前只有截图链路）；**嘴巴**——自然语音输出（流式边想边说、任意新话打断接话、多轮对话式回应，现有 TTS 仅单句播报结果）；播报中非停词新指令直接中断并执行；座舱↔个人记忆显式搬运（走显式复制/导入，如 `seed_cabin.py`，不做自动同步）；更多 TTS 提供方（GPT-SoVITS / CosyVoice 等，契约已留）
 
 ## [0.1.0] - 2026-12-18
 

@@ -6,7 +6,9 @@
 """
 import asyncio
 import os
+import shutil
 import sys
+import tempfile
 import wave
 
 import numpy as np
@@ -16,6 +18,12 @@ import soundfile as sf
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 import vp_gate
+
+# 测试隔离：合成音色的档案只写临时目录，绝不覆盖 ~/.freefall-bridge/voiceprint.npz
+# （2026-12-21 实测：跑全量测试把主人真实声纹档案冲成了 TTS 声线）
+_TMP_VP = tempfile.mkdtemp(prefix="vp_offline_")
+vp_gate.VP_DIR = _TMP_VP
+vp_gate.VP_FILE = os.path.join(_TMP_VP, "voiceprint.npz")
 
 SR = 16000
 OWNER = "zh-CN-XiaoxiaoNeural"
@@ -91,6 +99,7 @@ def main():
     for f in os.listdir("."):
         if f.startswith(("vp_owner_", "vp_other_")) and f.endswith(".mp3"):
             os.remove(f)
+    shutil.rmtree(_TMP_VP, ignore_errors=True)
 
 
 if __name__ == "__main__":
