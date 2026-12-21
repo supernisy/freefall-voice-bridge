@@ -98,6 +98,12 @@ barge_in = "on"
 #   off = 旧行为：执行中听到的话丢弃（停止词仍放行刹车）
 mailbox = "on"
 mailbox_max = 5
+# 声纹门（add-voiceprint-re-enroll，v0.23.0）：仓库自带配置调试期默认 off；正式使用改 "on" 或启动加 --vp
+#   on  = 门开：多条件模板（soft/normal/loud 均值 + 全局均值，取最大余弦）三态判定
+#         拦截<下界 | 灰区放行 [下界,上界) 并标注计数 | 主人≥上界；未注册/音频<0.8s 自动放行
+#   注册：python vp_gate.py enroll-multi（3 条件×3 句；可选 --non-owner 3 录旁人/电视/旁白样本校准阈值）
+#   off = 门关：不加载声纹档案、不预热模型、不做声纹判定（--no-vp 可显式关闭）
+voiceprint = "off"
 # 短指令快路径（add-fast-command-path，v0.22.0）：常见确定短命令不经 planner/freefall 子进程，本地直办
 #   on  = 开/关应用、音量/静音、锁屏、显示桌面、截图 5 类短句由 HassIL 句子模板整句命中 → 本地执行（毫秒级）；
 #         复杂句/多步/指代/没命中/动作失败一律照旧交 planner，功能不少

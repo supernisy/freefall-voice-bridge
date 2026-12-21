@@ -33,6 +33,8 @@
             指令邮箱（v0.20.0，--mailbox on）：执行中说的话排队接力；含改口词→中止当前任务+新话插最前；喊「停」清空邮箱
             短指令快路径（v0.22.0，--fast-cmd on）：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类短句
                   → HassIL 句子模板整句命中即本地直办（毫秒级，不调 planner/不起 freefall 子进程）；其余/失败回退 planner
+            声纹门（v0.23.0，默认关：bridge.toml voiceprint="off"；--vp 开）：soft/normal/loud 多条件模板 + 灰区放行
+                  → 非主人指令丢弃（vp_gate.py）；调试期默认关闭不加载档案不预热模型
             记忆写入蒸馏（v0.20.0，--mem-distill on）：任务经历不直接落库，满批（8 条）或会话结束由 LLM 蒸馏后再写
 ```
 
@@ -83,6 +85,7 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `--barge-in on|off`（播报抢话，默认 on：播报中说出新指令→掐播报并执行）、`--trace-file`（trace JSONL 路径）、
 `--mailbox on|off`（指令邮箱，默认 on）/ `--mailbox-max N`（最多排几条，默认 5）、
 `--fast-cmd on|off`（短指令快路径，默认 on：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类短命令本地 HassIL 模板命中即执行，不调 planner、不起 freefall 子进程；其余/失败/复杂句照旧交 planner）、
+`--vp` / `--no-vp`（声纹门开关：默认读 `bridge.toml voiceprint`，仓库自带配置为 **off** 调试期关闭；`--vp` 显式开、`--no-vp` 显式关；未注册自动放行）、`--vp-thr X`（临时覆盖声纹阈值=无灰区）、
 `--mem-distill on|off`（记忆写入蒸馏，默认 on）/ `--distill-batch N`（满几条蒸馏一次，默认 8）/ `--distill-queue path`（蒸馏队列 JSONL，默认 `~/.freefall-bridge/distill_queue.jsonl`）。
 
 ### 输入层细分（v0.11.0，耳朵可换：云端 / 本地离线 + 新 AI 可切）
@@ -445,6 +448,7 @@ tts_interrupt = "on"       # 播报热停：播报中喊「停/别说了/闭嘴�
 barge_in = "on"            # 播报抢话：播报中说出新指令→掐播报并转执行（off=只保留热停）
 mailbox = "on"             # 指令邮箱：执行中说的话排队接力 / 改口中止 / 「停」清空（off=旧过滤）
 mailbox_max = 5            # 邮箱最多排几条（1~20）
+voiceprint = "off"         # 声纹门（v0.23.0）：on=开 | off=关（仓库默认调试期关；--vp 可显式开）；注册 python vp_gate.py enroll-multi
 fast_cmd = "on"            # 短指令快路径（v0.22.0）：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类短句 HassIL 模板命中本地直办（off=全部走原执行器/planner）
 mem_distill = "on"         # 记忆写入蒸馏：任务经历入队，满批或会话结束蒸馏入 L1/L2 + 摘要 L3（off=不落库）
 distill_batch = 8          # 满几条经历蒸馏一次（1~50）
@@ -461,20 +465,38 @@ planner 一旦用 `inspect X Y W H` 放大某块区域，下一轮起截图只�
 
 实现为 `roi_hook/`（`sitecustomize.py` 运行时注入 freefall 子进程，**不改上游源码**）；`--roi off` 或 `bridge.toml roi = "off"` 关闭（关闭时 `[ROI] mode=off` 仍打印用量基线）；`python probe_roi_tokens.py` 可复测图像 token。
 
-### 声纹门（只听主人的）
+### 声纹门（只听主人的；v0.23.0 多条件重注册 + 灰区 + 开关）
 
-本地说话人识别（resemblyzer d-vector，纯 CPU）：非主人的指令在执行前被丢弃。
-首次使用需注册（真人在场，读 5 句话）：
+本地说话人识别（resemblyzer d-vector，纯 CPU）：非主人的指令在执行前被丢弃。**默认关**（仓库 `bridge.toml` 里 `voiceprint = "off"`，调试期先不开，不加载档案不预热模型）；要用时启动加 `--vp` 或把配置改 `"on"`。
+
+**多条件重注册（推荐）**——按「轻声 / 正常 / 大声」各录 3 句，覆盖音量与距离变化（Lombard 效应），最多约 1 分钟：
 
 ```bash
-python vp_gate.py enroll               # 录 5 句生成声纹 ~/.freefall-bridge/voiceprint.npz
-python vp_gate.py enroll --non-owner 3 # 可选：再录 3 段旁人/电视声，自动校准阈值
-python vp_gate.py check                # 查看注册状态
-python vp_gate.py test x.wav           # 测一段音频的相似度
+python vp_gate.py enroll-multi                 # soft/normal/loud 各 3 句 → 4 模板（3 条件均值 + 全局均值）
+python vp_gate.py enroll-multi --non-owner 3   # 可选：再录 3 段旁人/电视/旁白样本 → 个体校准阈值
+python vp_gate.py check                        # 查看模板数/条件/三区间阈值/校准信息
+python vp_gate.py test x.wav                   # 测一段音频（16k mono wav）的相似度
 ```
 
-注册后 `VOICE-LIVE.bat` 启动即生效；`--no-vp` 关闭、`--vp-thr 0.7` 调阈值。
-未注册/声音太短/模型异常时自动放行，不会把主人锁在外面。
+语料提示：`soft` 贴近麦克风轻声说、`normal` 平时距离音量、`loud` 稍远（约 1 米）抬高音量；每句 1.5~4s 任意话（「今天天气不错」「打开记事本」），说完停 0.9s 自动进下一句；太短/没声/处理失败会提示重来；`--save-wavs DIR` 可把每句另存 wav 复核（默认不落盘）；重录前旧档自动备份为 `voiceprint.bak.npz`，新档原子写入。
+
+**三态判定（`sim = max(各模板余弦)`）**：
+
+| 分数 | 结果 |
+|---|---|
+| `sim < threshold` | 硬拦：非主人 → 指令丢弃并计数 |
+| `threshold <= sim < gray_hi` | 灰区：**放行 + 标注 `[声纹] 灰区放行(...)` + `vp_stat.gray` 计数**（偏主人取舍：宁多听不锁死） |
+| `sim >= gray_hi` | 主人 |
+
+**真正判定线是 `gray_hi`**，`threshold` 只是硬拦下界；会话结束 `[声纹统计]` 有灰区次数时追加「灰区放行 G 次」；trace 声纹段 note 标 `灰区放行 sim=…`。
+
+**阈值怎么来**：`enroll-multi` 自动校准——主人 9 句做留一（每折去掉该句后重建全部模板，与运行期同口径打分），取最低分 `self_min`；非主人样本取对模板集的最大分 `other_max`。默认 `0.62~0.68`（灰区 0.06）；有非主人样本且可分（`gap = self_min - other_max >= 0.10`）时：
+`base = other_max + 0.03`（小样本安全余量），`threshold = base + 0.25*(self_min-base)` 夹在 `0.55~0.92`，`gray_hi = base + 0.65*(self_min-base)`（≥ threshold+0.02，≤0.95）；gap < 0.10 或夹紧后阈值越过主人分数则回退默认并告警，不崩。
+默认值来自单模板经验，多模板 `max` 会略抬分：真机验收要求 **TTS/电视旁白对 4 模板 max 必须 < threshold**，不达标就加录 `--non-owner 3` 校准或收紧默认值。
+
+**开关**：`bridge.toml voiceprint = "on"` 或 `--vp` 开启（CLI 显式 > toml > 默认 on）；`--no-vp` / `"off"` 关闭；`--vp-thr X` 临时把 `threshold` 与 `gray_hi` 同时设为 X（即无灰区，兼容旧语义）。注册后 `VOICE-LIVE.bat` 仍按配置（仓库默认关）；未注册/音频短于 0.8s/模型异常时自动放行，不会把主人锁在外面。旧 `python vp_gate.py enroll`（5 句单模板）与 v1 旧档继续兼容。
+
+**不在本期**：分数归一化（Z/T/S-norm、AS-Norm，需大 cohort）、换更强嵌入器（ECAPA-TDNN/CAM++）、防重放/合成语音检测、灰区二次验证。
 
 ## 需求管理
 
@@ -508,6 +530,7 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 - [x] 记忆写入蒸馏（v0.20.0，add-memory-distill）：`mem_distill.py`（JSONL 队列 → 满批/会话结束 LLM 蒸馏 L1/L2 + 1 条 L3 摘要 → 去重写 LMR）、`prune-l3` 旧流水备份后软删、`--mem-distill`/`--distill-batch`/`--distill-queue`
 - [x] 流式播报（v0.21.0，add-streaming-tts）：`stream_tts.py` 分句器（借 LiveKit `_basic_sent.py` 规则：缩写/域名/小数点保护、短句合并、超长弱标点切块、括号保护）+ `TtsAnnouncer` 后台逐句合成预取、主线程边收边播、热停立刻掐断、句级缓存、`--tts-stream on|off`；`command_mailbox` 改口判定换 voice-ctl 规则
 - [x] 短指令快路径（v0.22.0，add-fast-command-path）：`fast_cmd.py`（借 Home Assistant HassIL 句子模板整句识别：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类本地动作；护栏拦多步/指代/过长；`fast_commands.toml` 自定义应用）+ `voice_bridge` hand 段分流（命中毫秒级直办不调 planner/不起 freefall 子进程；失败/未命中回退执行器；`--fast-cmd on|off` 默认 on）
+- [x] 声纹多条件重注册 + 灰区 + 开关（v0.23.0，add-voiceprint-re-enroll）：`vp_gate.py` 档案 v2（soft/normal/loud 条件模板 + global 均值模板取最大余弦；v1 兼容；原子写）、`calibrate` LOO 同口径 + `_thresholds`（安全余量 0.03/可分门槛 0.10/夹紧 0.55~0.92/越界回退）、三态「硬拦 | 灰区放行并标注计数 | 主人」、`enroll-multi` 3 条件×3 句 + `--non-owner` 校准 + 自适应底噪录制 + 备份 + `--save-wavs`；开关 `bridge.toml voiceprint="off"` 调试期默认关（`--vp` 显式开 > toml > 默认 on）+ 灰区统计 `vp_stat.gray`
 - [ ] 记忆自动同步（2026-12-21 正式立项 `add-memory-auto-sync`，活跃提案 0/14 待排期）：`mem_sync.py` 定期调度层（默认 off 只报告 / add-only 仅自动新增；锁 + 审计 + 计划任务；实时 Phase C 另开）
 
 ## License

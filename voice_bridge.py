@@ -55,7 +55,8 @@ import argparse, asyncio, glob, json, os, re, subprocess, sys, traceback, urllib
 from collections import deque
 import numpy as np
 import sounddevice as sd
-from vp_gate import load_profile, warmup as vp_warmup, check as vp_check  # 声纹门（resemblyzer 懒加载，不拖启动）
+from vp_gate import (load_profile, warmup as vp_warmup, check as vp_check,
+                     describe_profile as vp_describe, GRAY_PREFIX as VP_GRAY_PREFIX)  # 声纹门（resemblyzer 懒加载，不拖启动）
 from cabin_memory import (build_memory as mem_build, record_task as mem_record_task,
                           try_remember as mem_try_remember)
 from session_memory import WorkingMemory, WORKMEM_TURNS, WORKMEM_TTL_SEC
@@ -323,7 +324,7 @@ class Bridge:
         self.cur_utt = []          # float32 帧累积（封顶 10s）
         self.cur_utt_ready = False
         self.vp_prof = None        # 声纹档案（run 时懒加载）
-        self.vp_stat = {"checked": 0, "blocked": 0}
+        self.vp_stat = {"checked": 0, "blocked": 0, "gray": 0}  # gray：灰区放行计数（add-voiceprint-re-enroll）
         self._prep_cancel = None   # 待执行阶段（已过闸门、尚未进 hand）的取消信号：这期间说「停」也能刹
         self._vp_warm_task = None  # 声纹模型后台预热任务
         self.ambient = None        # 环境账本（add-eyes-presence-watch）：在场状态 + 最近一次视觉观察摘要
@@ -836,6 +837,11 @@ class Bridge:
                     tr.set_outcome("声纹拦截")
                     print(f"  [声纹] 非主人声音(sim={sim:.3f}, {why}) → 丢弃（执行中听到）", flush=True)
                     return
+                if why.startswith(VP_GRAY_PREFIX):  # 灰区放行：计数 + 标注（偏主人取舍）
+                    self.vp_stat["gray"] += 1
+                    with tr.stage("voiceprint") as vsp:
+                        vsp.note = f"灰区放行 sim={sim:.2f}"
+                    print(f"  [声纹] 灰区放行(sim={sim:.3f}, {why})", flush=True)
             steer = mbx_mod.is_steer(bare)
             qtext = mbx_mod.steer_instruction(bare) if steer else text
             # 光杆否定（「不对」「不是」「重来」）：只中止当前任务并清空队列，不把否定词当新指令执行
@@ -1125,9 +1131,13 @@ class Bridge:
                     except Exception as e:
                         ok, sim, why = True, 0.0, f"判定异常放行({type(e).__name__})"
                     self.vp_stat["checked"] += 1
+                    gray = why.startswith(VP_GRAY_PREFIX)
                     if not ok:
                         vsp.status = "blocked"
                         vsp.note = f"非主人 sim={sim:.2f}"
+                    elif gray:
+                        self.vp_stat["gray"] += 1
+                        vsp.note = f"灰区放行 sim={sim:.2f}"
                     elif sim > 0:
                         vsp.note = f"主人 sim={sim:.2f}"
                     else:
@@ -1139,7 +1149,9 @@ class Bridge:
                     print(f"  [声纹] 非主人声音(sim={sim:.3f}, {why}) → 丢弃", flush=True)
                     trace.set_outcome("声纹拦截")
                     return
-                if sim > 0:
+                if gray:
+                    print(f"  [声纹] 灰区放行(sim={sim:.3f}, {why})", flush=True)
+                elif sim > 0:
                     print(f"  [声纹] 主人(sim={sim:.3f}, {why})", flush=True)
             if prep.is_set():  # 声纹判定期间听到「停」→ 不进执行，直接收口
                 trace.set_outcome("已取消（待执行）")
@@ -1531,13 +1543,16 @@ class Bridge:
         if self.args.vp and not text_mode:
             self.vp_prof = load_profile()
             if self.vp_prof is None:
-                print("[声纹] 未注册（python vp_gate.py enroll 注册后自动生效）", flush=True)
+                print("[声纹] 未注册（python vp_gate.py enroll-multi 注册后自动生效；旧 enroll 仍可用）", flush=True)
             else:
                 if self.args.vp_thr:
                     self.vp_prof["threshold"] = self.args.vp_thr
-                print(f"[声纹] 门已开 阈值={self.vp_prof['threshold']:.2f} "
+                    self.vp_prof["gray_hi"] = self.args.vp_thr  # 阈值覆盖 = 无灰区（旧语义）
+                print(f"[声纹] 门已开 {vp_describe(self.vp_prof)} "
                       f"(注册于 {self.vp_prof.get('enrolled_at')}; --no-vp 关闭)", flush=True)
                 self._vp_warm_task = asyncio.create_task(self._warm_voiceprint())
+        elif not self.args.vp and not text_mode:
+            print('[声纹] 已关闭（调试期默认；--vp 开启 / bridge.toml voiceprint="on"）', flush=True)
         # 座舱记忆（memory-source-policy）：默认 auto；座舱库自包含（管家 L1~L3 + 背景底库 L4），只读本机座舱库
         # 本地 KWS 唤醒门（add-local-kws-wake）：唤醒词音频本地检测命中才推流上云
         wakes0 = _wake_list(self.args.wake)
@@ -1857,7 +1872,7 @@ class Bridge:
                       f"层2语义 {s['sem_calls']} 次 → STOP {s['sem_stop']} 次", flush=True)
             v = self.vp_stat
             if v["checked"]:
-                print(f"[声纹统计] 判定 {v['checked']} 次 → 拦截 {v['blocked']} 次", flush=True)
+                print(_vp_stats_line(v), flush=True)
             k = self.kws_stat
             if self.kws_active:
                 print(f"[KWS统计] 本地命中 {k['detected']} 次 → 开推 {k['flushed']} 次 | "
@@ -1902,6 +1917,12 @@ def load_bridge_config(path=None):
     except Exception as e:
         print(f"[配置] {path} 解析失败({type(e).__name__}: {e})，忽略并用默认值", flush=True)
         return {}, None
+
+def _vp_stats_line(v):
+    """会话结束 [声纹统计] 行（add-voiceprint-re-enroll）：gray=0 保持旧输出，灰区>0 追加次数。"""
+    extra = f" | 灰区放行 {v.get('gray', 0)} 次" if v.get("gray") else ""
+    return f"[声纹统计] 判定 {v['checked']} 次 → 拦截 {v['blocked']} 次{extra}"
+
 
 def apply_settings(args, cfg):
     """合并优先级：命令行显式参数 > bridge.toml > 内置默认；写回 args 并设置模块级闸门参数。
@@ -2112,6 +2133,11 @@ def apply_settings(args, cfg):
     if fcv is None:
         fcv = cfg.get("fast_cmd", "on")
     args.fast_cmd = "off" if str(fcv).strip().lower() in ("off", "false", "0", "no", "关") else "on"
+    # 声纹门（add-voiceprint-re-enroll）：CLI --vp/--no-vp（None=未指定）> bridge.toml voiceprint > 内置默认 on
+    vpv = getattr(args, "vp", None)
+    if vpv is None:
+        vpv = cfg.get("voiceprint", "on")
+    args.vp = False if str(vpv).strip().lower() in ("off", "false", "0", "no", "关") else True
     # 记忆写入蒸馏（add-memory-distill）：on|off 默认 on；批量阈值/队列路径可调
     mdv = getattr(args, "mem_distill", None)
     if mdv is None:
@@ -2151,6 +2177,7 @@ def apply_settings(args, cfg):
             "eyes_context": args.eyes_context,
             "mailbox": args.mailbox, "mailbox_max": args.mailbox_max,
             "fast_cmd": args.fast_cmd,
+            "vp": "on" if args.vp else "off",
             "mem_distill": args.mem_distill, "distill_batch": args.distill_batch,
             "distill_queue": args.distill_queue}
 
@@ -2168,8 +2195,8 @@ def main():
     ap.add_argument("--stop-words", default=None, help="停止词表(逗号分隔，默认 bridge.toml 或内置)")
     ap.add_argument("--no-vad", action="store_true", help="关闭本地静音拦截(全部帧上云，调试用)")
     ap.add_argument("--vad-thr", type=float, default=None, help="静音阈值RMS(默认 bridge.toml 或 0.010)")
-    ap.add_argument("--vp", action=argparse.BooleanOptionalAction, default=True,
-                    help="声纹门(默认开；未注册自动跳过；--no-vp 关闭)")
+    ap.add_argument("--vp", action=argparse.BooleanOptionalAction, default=None,
+                    help="声纹门(默认读 bridge.toml voiceprint，缺省 on；未注册自动跳过；--vp 开 / --no-vp 关)")
     ap.add_argument("--vp-thr", type=float, default=None, help="声纹阈值覆盖(默认用注册时校准值)")
     ap.add_argument("--mem", nargs="?", const="auto", choices=("auto", "full", "off"), default=None,
                     help="座舱记忆档位(默认 bridge.toml 或 auto)：auto=座舱库管家层L1~L3+背景底库L4仅显式意图；"
@@ -2287,7 +2314,7 @@ def main():
               f"vad_thr={eff['vad_thr']} kws={eff['kws']} roi={eff['roi']} mem={eff['mem']} "
               f"asr={eff['asr']} planner={eff['planner_model']} "
               f"workmem={eff['workmem']}({eff['workmem_turns']}轮/{eff['workmem_ttl']:.0f}s) "
-              f"executor={eff['executor']} fast_cmd={eff['fast_cmd']} harness={eff['harness']} announce={ann_disp} "
+              f"executor={eff['executor']} fast_cmd={eff['fast_cmd']} vp={eff['vp']} harness={eff['harness']} announce={ann_disp} "
               f"eyes={eff['eyes']} watch={eff['watch']} ctx={eff['eyes_context']} "
               f"mailbox={eff['mailbox']}(max{eff['mailbox_max']}) "
               f"distill={eff['mem_distill']}({eff['distill_batch']}条/批) 停止词={eff['stop_words']}个", flush=True)
