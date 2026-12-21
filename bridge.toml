@@ -89,6 +89,21 @@ tts_interrupt = "on"
 # 播报中抢话执行（add-voice-barge-in）：播报时说出非停词的新指令（自动剥掉自己播报的回声）→ 立刻掐掉播报
 #   并把这句话送进正常链路（闸门→记忆→执行→播报）；需 tts_interrupt = "on"；off = 只保留热停（停词掐播报）
 barge_in = "on"
+# 指令邮箱（add-command-mailbox，v0.20.0）：任务执行中听到的话不再直接丢弃
+#   on  = 排队（FIFO，默认最多 5 条），当前任务结束后自动接着执行；含「不对/改成/换成/应该是/说错了…」
+#         判改口（Steer）→ 清空旧队列、中止当前任务、新话排最前执行；说「停」立即清空邮箱（停止=全停）
+#   off = 旧行为：执行中听到的话丢弃（停止词仍放行刹车）
+mailbox = "on"
+mailbox_max = 5
+# 记忆写入蒸馏（add-memory-distill，v0.20.0）：长期库只由蒸馏器写，不逐句照抄
+#   on  = 任务完成只追加进本地蒸馏队列（不直接写库）；队列满 distill_batch 条或会话结束 → LLM 蒸馏出
+#         稳定偏好(L1 semantic)/场景技能(L2 procedural) + 1 条 L3 批量摘要，才写入座舱库；一次性操作丢弃
+#   off = 关闭（任务经历不落长期库；显式「记住…」L1 口述写入不受影响）
+mem_distill = "on"
+distill_batch = 8
+# 蒸馏队列 JSONL 路径（留空默认 ~/.freefall-bridge/distill_queue.jsonl）
+# distill_queue = ""
+
 # 眼睛（add-eyes-ambient-vision）：on = 允许语音指令「看看我/看看屏幕/用眼睛看一下」→ 按需抓一帧摄像头
 #   (+当前屏幕截图) → 本地人脸在场检测 + 多模态视觉问答（复用 planner 模型/网关 qwen3.8-flash）；
 #   不常驻、不录视频、不落盘、不污染记忆；off = 关闭（默认，「看看我」当普通任务交给 planner）

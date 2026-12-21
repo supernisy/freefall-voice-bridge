@@ -1,6 +1,6 @@
 """
 direct voice control bridge — 对着麦克风说话，直接驱动 freefall 执行。
-版本 0.19.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
+版本 0.20.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
 
 输入层细分（split-input-layer）：耳朵 = 可插拔 ASR 通道（asr_providers.py）
   - dashscope（默认）：Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
@@ -36,6 +36,10 @@ direct voice control bridge — 对着麦克风说话，直接驱动 freefall �
       摄像头(+当前屏幕截图) → 本地人脸在场检测 + 多模态视觉问答 → 播报；不常驻不落盘不污染记忆
   - 眼睛二期（add-eyes-presence-watch）：--watch on 后台每 N 秒本地人脸检测判主人在/离开（不联网不落盘），
       状态画面摘要 [当前环境]（在场状态 + 最近一次视觉观察）注入 planner；--eyes-context auto|on|off
+  - 指令邮箱（add-command-mailbox）：任务执行中听到的话不再直接丢——自动排队，完成后接着执行；
+      含「不对/改成/换成/应该是…」判改口 → 中止当前任务改做新话；说「停」立即清空队列；--mailbox on|off
+  - 记忆写入蒸馏（add-memory-distill）：任务完成只进本地蒸馏队列，满批/会话结束由 LLM 蒸馏出稳定偏好(L1)/
+      场景技能(L2) + 1 条 L3 摘要才写长期库，一次性操作不落库；--mem-distill on|off / --distill-batch N
 
 用法：
   python voice_bridge.py                    # 真麦克风，真执行 (--live)
@@ -66,6 +70,8 @@ from harness import (Harness, get_announcer, announce_names, ECHO_TAIL_SEC,
 from tts_providers import provider_names as tts_provider_names, normalize_rate, DEFAULT_TTS_PROVIDER
 import eyes as eyes_mod  # 眼睛（add-eyes-ambient-vision）：摄像头 + 屏幕视觉问答（cv2/PIL 懒加载）
 import eyes_watch as eyes_watch_mod  # 眼睛二期（add-eyes-presence-watch）：持续在场状态机 + 环境画面注入摘要
+import command_mailbox as mbx_mod  # 指令邮箱（add-command-mailbox）：执行中听到的话排队/改口/停止
+import mem_distill as distill_mod  # 记忆写入蒸馏（add-memory-distill）：队列 + LLM 蒸馏才写长期库
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREEFFALL_DIR = os.path.join(HERE, "src-freefall")
@@ -304,7 +310,12 @@ class Bridge:
         self.last_end = 0.0
         self.t0 = None            # 当前任务开始时间
         self.pending_wake = None  # 唤醒词单独成句的挂起时刻（拼接窗口用）
-        self.tainted = False      # 本句是否开始于任务执行期间（执行中听到的话不执行）
+        self.tainted = False      # 本句是否开始于任务执行期间（执行中听到的话进邮箱/过滤）
+        # 指令邮箱（add-command-mailbox）：执行中听到的话排队，任务结束接力执行
+        self.mailbox = mbx_mod.CommandMailbox(maxlen=getattr(args, "mailbox_max", mbx_mod.MAILBOX_MAX))
+        self._mail_tasks = set()  # 邮箱接力任务引用（退出时取消）
+        self._distilling = False  # 蒸馏是否在跑（add-memory-distill）
+        self._distill_tasks = set()
         # 即时刹车统计（层1/层2）
         self.stat = {"instant_cand": 0, "instant_brake": 0, "sem_calls": 0, "sem_stop": 0}
         # 声纹门（提案 add-voiceprint-gate）：说话期间旁路累积整段，fire 前判说话人
@@ -736,6 +747,9 @@ class Bridge:
     async def stop_task(self, reason):
         """终止当前任务子进程；返回是否真的刹到了任务（供播报/编排判定）。
         待执行阶段（声纹判定/记忆召回中，尚未进 hand）说「停」→ 置取消信号，_run_task 检查后不执行。"""
+        mb_n = self.mailbox.clear()
+        if mb_n:
+            print(f"  [邮箱] 已清空 {mb_n} 条排队指令（停止即全停）", flush=True)
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
             print(f"  [刹车] {reason} → 已终止当前任务", flush=True)
@@ -747,6 +761,170 @@ class Bridge:
             return True
         print(f"  [提示] {reason}（当前没有任务在执行）", flush=True)
         return False
+
+    # ---- 指令邮箱（add-command-mailbox）：执行中听到的话排队 / 改口 / 停止清空 ----
+
+    def _mailbox_on(self):
+        return getattr(self.args, "mailbox", "on") != "off"
+
+    def _mailbox_enqueue(self, text, src="执行中", steer=False):
+        """入邮箱；改口（steer）先清空旧队列再插到最前。返回排队序号（1 起）或 None（满/空）。"""
+        if steer:
+            self.mailbox.clear()
+        n = self.mailbox.enqueue(text, src=src, front=steer)
+        if n is None:
+            print(f"\n  [邮箱] 队列已满（{self.mailbox.maxlen} 条）→ 丢弃「{str(text)[:40]}」", flush=True)
+        elif steer:
+            print(f"\n  [邮箱] 改口「{str(text)[:40]}」→ 清空旧队列并排到最前（中止当前任务后执行）", flush=True)
+        else:
+            print(f"\n  [邮箱] 任务执行中听到「{str(text)[:40]}」→ 已排队（第 {n} 条，完成后接着执行；说「停」清空）",
+                  flush=True)
+        return n
+
+    async def _mailbox_accept(self, text, src, ear_ms, bare):
+        """执行中听到的话：声纹门（真麦）→ 改口/排队进邮箱 → 改口则中止当前任务。
+        邮箱轮次执行时 src=邮箱，声纹在入队时已判定（避免用错句音频重复判）。"""
+        h = self._h()
+        tr = h.begin(text, src or "内部", ear_ms=ear_ms, ear_note="收句·邮箱")
+        try:
+            if (self.args.vp and not self.args.wav
+                    and sum(len(x) for x in self.cur_utt) >= int(SR * 0.5)):
+                audio = np.concatenate(self.cur_utt).reshape(-1)
+                self.cur_utt = []
+                self.cur_utt_ready = False
+                try:
+                    ok, sim, why = await asyncio.wait_for(
+                        asyncio.to_thread(vp_check, audio, profile=self.vp_prof), 10)
+                except Exception as e:
+                    ok, sim, why = True, 0.0, f"判定异常放行({type(e).__name__})"
+                self.vp_stat["checked"] += 1
+                if not ok:
+                    self.vp_stat["blocked"] += 1
+                    with tr.stage("voiceprint") as vsp:
+                        vsp.status = "blocked"
+                        vsp.note = f"非主人 sim={sim:.2f}"
+                    with tr.stage("gate") as gsp:
+                        gsp.status = "drop"
+                        gsp.note = "执行中·声纹拦截"
+                    tr.set_outcome("声纹拦截")
+                    print(f"  [声纹] 非主人声音(sim={sim:.3f}, {why}) → 丢弃（执行中听到）", flush=True)
+                    return
+            steer = mbx_mod.is_steer(bare)
+            qtext = mbx_mod.steer_instruction(bare) if steer else text
+            # 光杆否定（「不对」「不是」「重来」）：只中止当前任务并清空队列，不把否定词当新指令执行
+            if steer and (qtext in mbx_mod.STEER_BARE_NEGATIONS or len(qtext) < 2):
+                with tr.stage("gate") as gsp:
+                    gsp.note = "邮箱改口（光杆·只停）"
+                tr.set_outcome("邮箱改口停止")
+                killed = await self.stop_task("邮箱改口（只停）")
+                print(f"  [邮箱] 改口（只停，不新执行）：已中止当前任务"
+                      f"{'并清空队列' if killed or len(self.mailbox) == 0 else ''}", flush=True)
+                return
+            # 改口先把当前任务中止（stop_task 会清空旧队列），再把新指令入队——顺序不能反，
+            # 否则 stop_task 的"停止即全停"会把刚入队的新指令一起清掉（端到端实测抓到）
+            if steer:
+                old_n = len(self.mailbox)
+                if await self.stop_task("邮箱改口"):
+                    print("  [邮箱] 改口 → 已中止当前任务，马上执行新指令", flush=True)
+                elif old_n:
+                    self.mailbox.clear()
+                    print(f"  [邮箱] 已清空 {old_n} 条排队指令（改口）", flush=True)
+            n = self._mailbox_enqueue(qtext, "邮箱", steer=steer)
+            with tr.stage("gate") as gsp:
+                if n is None:
+                    gsp.status = "drop"
+                    gsp.note = "邮箱已满"
+                    tr.set_outcome("邮箱满丢弃")
+                elif steer:
+                    gsp.note = "邮箱改口"
+                    tr.set_outcome("邮箱改口")
+                else:
+                    gsp.note = f"邮箱排队#{n}"
+                    tr.set_outcome("邮箱排队")
+            if n is not None:
+                self._kick_mailbox()  # 任务若恰在此刻已收尾（stop_task 返回 False）也能接上
+        finally:
+            h.finish(tr)
+
+    def _kick_mailbox(self):
+        """接力执行：当前空闲且邮箱非空 → 取出一条按完整链路执行（src=邮箱）。返回是否起了新轮。"""
+        if self.busy or len(self.mailbox) == 0:
+            return False
+        item = self.mailbox.pop()
+        if not item:
+            return False
+        txt = item["text"]
+        print(f"  [邮箱] 接着执行刚才排队的指令：{txt[:40]}", flush=True)
+
+        async def run_item():
+            try:
+                await self.on_sentence(txt, "邮箱")
+            except Exception as e:
+                print(f"  [邮箱异常] {type(e).__name__}: {e}", flush=True)
+        try:
+            t = asyncio.create_task(run_item())
+            self._mail_tasks.add(t)
+            t.add_done_callback(self._mail_tasks.discard)
+        except RuntimeError:
+            # 无运行中的事件循环（同步单测直接调 _run_task）：放回队首，下次再接力
+            self.mailbox.enqueue(txt, src=item.get("src", "邮箱"), front=True)
+            return False
+        return True
+
+    # ---- 记忆写入蒸馏（add-memory-distill）：批量/会话结束把队列蒸馏进长期库 ----
+
+    def _spawn_distill(self, reason="批量"):
+        """后台起一次蒸馏（apply=True）；已在蒸/被关就跳过。失败队列保留。"""
+        if getattr(self, "_distilling", False) or not distill_mod.enabled():
+            return None
+
+        async def run_it():
+            self._distilling = True
+            try:
+                res = await asyncio.to_thread(distill_mod.distill, True, reason=reason)
+                for ln in distill_mod.format_summary(res).splitlines():
+                    print("  " + ln, flush=True)
+            except Exception as e:
+                print(f"  [蒸馏] 失败：{type(e).__name__}: {e}（队列保留，下次再蒸）", flush=True)
+            finally:
+                self._distilling = False
+        try:
+            self._distilling = True
+            t = asyncio.create_task(run_it())
+            self._distill_tasks.add(t)
+            t.add_done_callback(self._distill_tasks.discard)
+            return t
+        except RuntimeError:
+            self._distilling = False
+            return None
+
+    async def _flush_distill(self, reason="会话结束", timeout=15.0):
+        """会话结束时把剩余队列蒸一次（best-effort；超时/失败队列保留，不卡退出太久）。"""
+        if getattr(self, "_distilling", False) or not distill_mod.enabled():
+            return None
+        try:
+            if await asyncio.to_thread(distill_mod.pending_count) <= 0:
+                return None
+        except Exception:
+            return None
+        self._distilling = True
+        timed_out = False
+        try:
+            res = await asyncio.wait_for(
+                asyncio.to_thread(distill_mod.distill, True, reason=reason), timeout)
+            for ln in distill_mod.format_summary(res).splitlines():
+                print("  " + ln, flush=True)
+            return res
+        except asyncio.TimeoutError:
+            timed_out = True
+            print(f"  [蒸馏] {reason}收尾超时（{timeout:.0f}s）→ 队列保留，下次再蒸", flush=True)
+            return None
+        except Exception as e:
+            print(f"  [蒸馏] {reason}收尾失败：{type(e).__name__}: {e}（队列保留）", flush=True)
+            return None
+        finally:
+            if not timed_out:
+                self._distilling = False
 
     async def _fake_busy(self, seconds):
         """测试模式：用真子进程（ping）假装任务执行中，供即时刹车离线端到端验证。
@@ -900,12 +1078,12 @@ class Bridge:
             # 声纹门（提案 add-voiceprint-gate）：非主人语音丢弃，不执行。
             # 只在麦克风模式且已注册时生效；停止词路径不经过这里（执行中刹车不受限，安全侧取舍）。
             # 播报中抢话（add-voice-barge-in）：音频混着 TTS 回声，声纹嵌入不可靠 → 跳过判定（与热停同类取舍）
-            if src == "抢话" and self.args.vp:
+            if src in ("抢话", "邮箱") and self.args.vp:
                 self.cur_utt = []
                 self.cur_utt_ready = False
                 with trace.stage("voiceprint") as vsp:
                     vsp.status = "skip"
-                    vsp.note = "抢话跳过（混播报回声）"
+                    vsp.note = "抢话跳过（混播报回声）" if src == "抢话" else "邮箱跳过（排队时已判定）"
             # 判定条件按「当前句缓冲样本数 ≥0.5s」而非只认 VAD 静音释放置的 cur_utt_ready：
             # 真麦实测 ASR completed 有时早于 VAD 静音释放（0.85s 滞后）→ 旧条件整句跳过声纹门；
             # 同时消费后清空缓冲，避免残留音频被下一句误判
@@ -1074,8 +1252,15 @@ class Bridge:
                     if mem_on:
                         try:
                             if await asyncio.to_thread(mem_record_task, cleaned, ok_task, elapsed):
-                                print("  [记忆] 已落档(座舱·L3 经历, author=voice-bridge)", flush=True)
-                                pnotes.append("L3落档")
+                                try:
+                                    n_q = await asyncio.to_thread(distill_mod.pending_count)
+                                except Exception:
+                                    n_q = 0
+                                print(f"  [记忆] 已入蒸馏队列（待蒸馏 {n_q} 条；不直接落库，满 "
+                                      f"{distill_mod.batch_size()} 条或会话结束自动蒸馏）", flush=True)
+                                pnotes.append(f"蒸馏队列{n_q}")
+                                if distill_mod.enabled() and n_q >= distill_mod.batch_size():
+                                    self._spawn_distill("批量")
                         except Exception:
                             pass
                     if pnotes:
@@ -1083,12 +1268,14 @@ class Bridge:
                     else:
                         psp.status = "skip"
                         psp.note = "关闭"
-                print("[继续听...]", flush=True)
+                if len(self.mailbox) == 0:
+                    print("[继续听...]", flush=True)
         finally:
             if self._prep_cancel is prep:
                 self._prep_cancel = None
             if own_trace:
                 self._h().finish(trace)
+            self._kick_mailbox()  # 指令邮箱：任务结束（含取消/失败）后接力排队的话
 
     async def _invoke_run_task(self, cleaned, src, trace):
         """调用 _run_task；兼容测试桩把 _run_task 替换成旧签名 (cleaned, src) 的情况。"""
@@ -1213,9 +1400,21 @@ class Bridge:
         if self.args.mem == "off":
             print("[记忆] 已关闭（--mem off）", flush=True)
         else:
-            print(f"[记忆] 档位={self.args.mem}：座舱库 管家 L1~L3 召回+落档 / 背景底库 L4 "
+            print(f"[记忆] 档位={self.args.mem}：座舱库 管家 L1~L3 召回 / 背景底库 L4 "
                   f"{'仅显式意图查询' if self.args.mem == 'auto' else '全查'}；"
-                  f"非主人零注入（本机独立维护，不读个人库）", flush=True)
+                  f"非主人零注入（本机独立维护，不读个人库）；任务经历进蒸馏队列不直接落库", flush=True)
+            if distill_mod.enabled():
+                print(f"[记忆·蒸馏] 开：任务完成只进本地队列（{distill_mod.queue_path()}），满 "
+                      f"{distill_mod.batch_size()} 条或会话结束由 LLM 蒸馏出稳定偏好/场景技能才写长期库，"
+                      f"一次性操作丢弃（--mem-distill off 关闭）", flush=True)
+            else:
+                print("[记忆·蒸馏] 已关闭（--mem-distill off）：任务经历不落长期库", flush=True)
+        if self._mailbox_on():
+            print(f"[邮箱] 开：任务执行中听到的话自动排队（最多 {self.mailbox.maxlen} 条），完成后接着执行；"
+                  f"含「不对/改成/换成/应该是…」判改口→中止当前任务改做新话；说「停」立即清空队列"
+                  f"（--mailbox off 关闭）", flush=True)
+        else:
+            print("[邮箱] 已关闭（--mailbox off）：任务执行中听到的话丢弃（停止词仍放行）", flush=True)
         if getattr(self.args, "workmem", "on") == "off" or self.workmem is None:
             print("[工作记忆] 已关闭（--workmem off）", flush=True)
         else:
@@ -1274,10 +1473,12 @@ class Bridge:
                     await self.on_sentence(line.strip(), "文字")
             finally:
                 self._stop_watch()
+                await self._flush_distill("会话结束")
         else:
             for line in str(raw).splitlines():
                 if line.strip():
                     await self.on_sentence(line.strip(), "文字")
+            await self._flush_distill("会话结束")
 
     async def run(self):
         self.loop = asyncio.get_running_loop()
@@ -1314,6 +1515,7 @@ class Bridge:
             try:
                 await self._run_text()
             finally:
+                await self._flush_distill("会话结束")
                 try:
                     self._h().finish_session()
                 except Exception:
@@ -1421,9 +1623,11 @@ class Bridge:
                                       self.args.wake) if self.args.wake else _norm_for_wake(text)
                     comp = re.sub(r"(.)\1+", r"\1", bare)
                     if bare in STOP_WORDS or comp in STOP_WORDS:
-                        await self.on_sentence(text, src, ear_ms=ear_ms)  # 停止词放行
+                        await self.on_sentence(text, src, ear_ms=ear_ms)  # 停止词放行（stop_task 会清空邮箱）
                     elif self.args.stop_instant and _has_stop_trigger(bare):
                         await self.on_sentence(text, src, ear_ms=ear_ms)  # 含停字 → 层2 语义判定
+                    elif self._mailbox_on():
+                        await self._mailbox_accept(text, src, ear_ms, bare)  # 指令邮箱：排队/改口
                     else:
                         print(f"  [过滤] 任务期间听到的话不执行: {text[:40]}", flush=True)
                         h = self._h()
@@ -1597,6 +1801,9 @@ class Bridge:
                 pump_task.cancel()
             if fire_tasks:  # 等后台 fire 收尾（层2 判定最多 8s）
                 await asyncio.wait(fire_tasks, timeout=10)
+            for _t in list(getattr(self, "_mail_tasks", ())):  # 邮箱接力任务：退出即取消
+                _t.cancel()
+            await self._flush_distill("会话结束")  # 记忆写入蒸馏：会话结束蒸掉剩余队列
             if stream:
                 stream.stop(); stream.close()
             self._stop_watch()  # 眼睛二期：停掉持续在场监测线程
@@ -1839,6 +2046,37 @@ def apply_settings(args, cfg):
         evc = cfg.get("eyes_context", "auto")
     evc = str(evc).strip().lower()
     args.eyes_context = evc if evc in ("auto", "on", "off") else "auto"
+    # 指令邮箱（add-command-mailbox）：on|off 默认 on（任务执行中听到的话排队/改口，不丢话）
+    mbv = getattr(args, "mailbox", None)
+    if mbv is None:
+        mbv = cfg.get("mailbox", "on")
+    args.mailbox = "off" if str(mbv).strip().lower() in ("off", "false", "0", "no", "关") else "on"
+    mbm = getattr(args, "mailbox_max", None)
+    if mbm is None:
+        mbm = cfg.get("mailbox_max", mbx_mod.MAILBOX_MAX)
+    try:
+        args.mailbox_max = max(1, min(20, int(mbm)))
+    except (TypeError, ValueError):
+        args.mailbox_max = mbx_mod.MAILBOX_MAX
+    # 记忆写入蒸馏（add-memory-distill）：on|off 默认 on；批量阈值/队列路径可调
+    mdv = getattr(args, "mem_distill", None)
+    if mdv is None:
+        mdv = cfg.get("mem_distill", "on")
+    args.mem_distill = "off" if str(mdv).strip().lower() in ("off", "false", "0", "no", "关") else "on"
+    mdb = getattr(args, "distill_batch", None)
+    if mdb is None:
+        mdb = cfg.get("distill_batch", distill_mod.DISTILL_BATCH)
+    try:
+        args.distill_batch = max(1, min(50, int(mdb)))
+    except (TypeError, ValueError):
+        args.distill_batch = distill_mod.DISTILL_BATCH
+    mdq = getattr(args, "distill_queue", None)
+    if mdq is None:
+        mdq = cfg.get("distill_queue") or None
+    args.distill_queue = str(mdq) if mdq else None
+    distill_mod.configure(enabled=(args.mem_distill == "on"), batch=args.distill_batch,
+                          queue=args.distill_queue, model=PLANNER_MODEL,
+                          base_url=PLANNER_BASE_URL, key_env=PLANNER_KEY_ENV)
     return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
             "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
             "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi, "mem": args.mem,
@@ -1855,7 +2093,10 @@ def apply_settings(args, cfg):
             "watch": args.watch, "watch_interval": args.watch_interval,
             "watch_leave_sec": args.watch_leave_sec,
             "watch_arrive_frames": args.watch_arrive_frames,
-            "eyes_context": args.eyes_context}
+            "eyes_context": args.eyes_context,
+            "mailbox": args.mailbox, "mailbox_max": args.mailbox_max,
+            "mem_distill": args.mem_distill, "distill_batch": args.distill_batch,
+            "distill_queue": args.distill_queue}
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1945,6 +2186,18 @@ def main():
     ap.add_argument("--eyes-context", choices=("auto", "on", "off"), default=None,
                     help="环境画面注入(默认 bridge.toml 或 auto)：把 [当前环境]（在场状态+最近一次视觉观察摘要）"
                          "附在任务前给 planner；auto=eyes 或 watch 开时注入")
+    ap.add_argument("--mailbox", choices=("on", "off"), default=None,
+                    help="指令邮箱(默认 bridge.toml 或 on)：任务执行中听到的话排队、完成后接着执行；"
+                         "含改口词→中止当前任务改做新话；说「停」清空队列；off=旧行为（执行中听到的话丢弃）")
+    ap.add_argument("--mailbox-max", type=int, default=None,
+                    help="邮箱容量上限条数(默认 bridge.toml 或 5，范围 1~20)")
+    ap.add_argument("--mem-distill", choices=("on", "off"), default=None,
+                    help="记忆写入蒸馏(默认 bridge.toml 或 on)：任务完成只进本地队列，满批/会话结束由 LLM "
+                         "蒸馏出稳定偏好(L1)/场景技能(L2)+1条L3摘要才写长期库；off=不落长期库")
+    ap.add_argument("--distill-batch", type=int, default=None,
+                    help="蒸馏队列多少条触发一次批量蒸馏(默认 bridge.toml 或 8)")
+    ap.add_argument("--distill-queue", default=None,
+                    help="蒸馏队列 JSONL 路径(默认 ~/.freefall-bridge/distill_queue.jsonl)")
     ap.add_argument("--trace-file", default=None,
                     help="编排 trace JSONL 路径(默认：开日志时写 <log-dir>/traces.jsonl；--no-log 则不写)")
     ap.add_argument("--no-log", action="store_true", help="关闭会话日志落盘")
@@ -1970,7 +2223,9 @@ def main():
               f"asr={eff['asr']} planner={eff['planner_model']} "
               f"workmem={eff['workmem']}({eff['workmem_turns']}轮/{eff['workmem_ttl']:.0f}s) "
               f"executor={eff['executor']} harness={eff['harness']} announce={ann_disp} "
-              f"eyes={eff['eyes']} watch={eff['watch']} ctx={eff['eyes_context']} 停止词={eff['stop_words']}个", flush=True)
+              f"eyes={eff['eyes']} watch={eff['watch']} ctx={eff['eyes_context']} "
+              f"mailbox={eff['mailbox']}(max{eff['mailbox_max']}) "
+              f"distill={eff['mem_distill']}({eff['distill_batch']}条/批) 停止词={eff['stop_words']}个", flush=True)
     try:
         asyncio.run(Bridge(args).run())
         print("[退出] 会话正常结束")

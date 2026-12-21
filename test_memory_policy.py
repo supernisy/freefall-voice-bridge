@@ -69,13 +69,28 @@ chk(ok, "座舱库自动 init（临时目录）")
 ok_r, content = cm.try_remember("记住，以后下载都放 D 盘")
 chk(ok_r and content == "下载都放 D 盘", "try_remember 写 L1 成功")
 ok_r2, _ = cm.try_remember("记一下 我喜欢深色模式")
+# add-memory-distill：record_task 只入蒸馏队列，不再逐任务照抄写 L3
+import mem_distill as md
+md.configure(enabled=True, batch=8, queue=os.path.join(TMP, "distill_queue.jsonl"))
 ok_t = cm.record_task("打开记事本并输入 Hello World", True, 12.3)
-chk(ok_t, "record_task 写 L3 成功")
+chk(ok_t and md.pending_count() == 1, "record_task 只入蒸馏队列（1 条待蒸）")
+subprocess.run([sys.executable, cm.MEM_PY, "rebuild", "--data-dir", cm.CABIN_DATA],
+               capture_output=True, text=True, encoding="utf-8", timeout=120)  # 防 LMR 索引时序 flake
 lines, meta = cm.cabin_recall("下载 放哪 深色 记事本", budget=700)
 chk(any("[记忆·偏好]" in l and "D 盘" in l for l in lines), f"召回含偏好标签 → {lines}")
-chk(any("[记忆·经历]" in l and "记事本" in l for l in lines), f"召回含经历标签 → {lines}")
+chk(not any("经历" in l for l in lines), "未蒸馏前不写 L3 流水（无经历标签）")
 chk(all(("[记忆·" in l) for l in lines), "每行均带来源标签")
 chk(sum(len(l.encode("utf-8")) + 1 for l in lines) <= 700, "座舱预算 ≤700B")
+# 蒸馏 apply：候选写 L2、压缩摘要写 L3、队列清空
+_sum = md.distill(apply=True, llm=lambda msgs: '[{"type":"procedural","abstract":"记事本用来记待办",'
+                                                  '"conclusion":"主人用记事本记录待办事项","reason":"可复用习惯"}]')
+chk(_sum["ok"] and _sum["applied"] and len(_sum["added"]) == 1 and md.pending_count() == 0,
+    "distill apply：候选写入 + 队列清空")
+subprocess.run([sys.executable, cm.MEM_PY, "rebuild", "--data-dir", cm.CABIN_DATA],
+               capture_output=True, text=True, encoding="utf-8", timeout=120)
+lines2, _ = cm.cabin_recall("记事本 待办 偏好", budget=700)
+chk(any("[记忆·场景]" in l and "记事本用来记待办" in l for l in lines2), f"召回含蒸馏场景 → {lines2}")
+chk(any("[记忆·经历]" in l and "语音会话摘要" in l for l in lines2), f"召回含压缩 L3 摘要 → {lines2}")
 
 # ---------- 5. 背景底库（L4）：座舱库里按 author 前缀分层，默认不注入 ----------
 # 模拟 seed_cabin.py 从个人库复制过来的背景条目（author=import:*，provenance 三段）

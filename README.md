@@ -14,11 +14,12 @@
        ──► ASR 通道（asr_providers.py，--asr dashscope|local）：
              dashscope（默认）= Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
              local = 本地 SenseVoice-Small 离线（sherpa-onnx，CPU 无 key，增量复解滚字）
-       ──► 车机式闸门（唤醒词 + 跟进窗口 + 停止词 + 执行中过滤，纯文本规则零 token）
+       ──► 车机式闸门（唤醒词 + 跟进窗口 + 停止词 + 指令邮箱：执行中排队/改口/停止清空，纯文本规则零 token）
        ──► 执行器（executors.py 可插拔，默认 freefall：planner=qwen3.8-flash 可配置 视觉+toolcall，decider=local 规则零 token；可换 skydive 升级适配器）
             └─ 截图固定 1280 长边档 + 变化门控（屏幕没变不截）+ ROI 裁剪（inspect 过哪块下轮只送哪块 + 320 缩略图）
        ──► 语音会话工作记忆（最近 5 轮任务+成败+动作摘要，进程内 ≤600B，指代锚点）
        ──► 座舱管家记忆（默认 auto）：座舱库自包含（管家 L1~L3 + 背景底库 L4，本机维护）+ 声纹身份过滤 + 预算控制
+                 写入前先蒸馏（v0.20.0）：任务经历只入本地队列，满批/会话结束才蒸馏出 L1 偏好 + L2 技能 + 1 条 L3 摘要
        ──► Harness 编排（harness.py）：每句分段打点「耳朵→闸门→声纹→记忆→执行→播报→落档」
             每轮 [编排] 一行 + 会话 [编排汇总] + JSONL trace；eval_harness.py 离线评测
             播报出口可插拔（--announce console|tts|off）：tts 真说出口（tts_providers.py：edge 在线 / sapi 离线）
@@ -28,6 +29,8 @@
                   → 本地 Haar 人脸在场 + 多模态视觉问答（eyes.py；默认 off、不常驻不落盘不污染记忆）
             眼睛二期（v0.19.0，--watch on）：后台每 2s 本地人脸检测判主人在/离开（不联网不落盘）
                   → 状态变化 + 最近一次观察摘要 [当前环境] 注入 planner（--eyes-context auto|on|off）
+            指令邮箱（v0.20.0，--mailbox on）：执行中说的话排队接力；含改口词→中止当前任务+新话插最前；喊「停」清空邮箱
+            记忆写入蒸馏（v0.20.0，--mem-distill on）：任务经历不直接落库，满批（8 条）或会话结束由 LLM 蒸馏后再写
 ```
 
 设计原则：**能在本地规则解决的绝不进模型**——闸门、安全确认（decider=local）、
@@ -62,7 +65,7 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 | 唤醒+停顿 | 「电脑」→（10 秒内）「打开记事本」 | 挂起拼接，不用一口气说完 |
 | 连续指令 | 任务完成后 25 秒内直接说 | 跟进窗口，不用再喊唤醒词 |
 | 刹车 | 执行中喊「停止 / 停停停 / 算了 / 取消」 | 重复字压缩匹配，立即杀进程 |
-| 自言自语 | 任务期间说的闲话 | 自动过滤不执行（`[过滤]` 标记） |
+| 任务中插话 | 执行中直接说新指令 / 改口 / 「停」 | 入**指令邮箱**排队接力；含「改成/换成/不对…」判改口（中止当前+新话插最前）；「停止」清空邮箱全停；`--mailbox off` 退回旧过滤 |
 
 `VOICE-DRY.bat` 只打印会做什么不动鼠标；参数：`--wake`（换唤醒词，逗号分隔多个：`电脑,小助手`）、`--mem auto|full|off`（座舱记忆档位，默认 auto）、`--executor`（执行器适配，默认 freefall）、
 `--followup-sec`（跟进窗口）、`--stop-words`（停止词表）、`--vad-thr`（静音阈值）、`--no-vad`（关 VAD 调试）、`--wav x.wav`（离线测试）、
@@ -73,7 +76,9 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `--harness on|off`（编排打点，默认 on）、`--announce console|tts|off`（播报出口，默认 console；tts=真说出口）、
 `--tts-provider auto|edge|sapi` / `--tts-voice` / `--tts-rate`（TTS 提供方/音色/语速）、
 `--tts-interrupt on|off`（播报热停，默认 on：播报中喊「停」立刻掐掉播报）、
-`--barge-in on|off`（播报抢话，默认 on：播报中说出新指令→掐播报并执行）、`--trace-file`（trace JSONL 路径）。
+`--barge-in on|off`（播报抢话，默认 on：播报中说出新指令→掐播报并执行）、`--trace-file`（trace JSONL 路径）、
+`--mailbox on|off`（指令邮箱，默认 on）/ `--mailbox-max N`（最多排几条，默认 5）、
+`--mem-distill on|off`（记忆写入蒸馏，默认 on）/ `--distill-batch N`（满几条蒸馏一次，默认 8）/ `--distill-queue path`（蒸馏队列 JSONL，默认 `~/.freefall-bridge/distill_queue.jsonl`）。
 
 ### 输入层细分（v0.11.0，耳朵可换：云端 / 本地离线 + 新 AI 可切）
 
@@ -268,6 +273,49 @@ python voice_bridge.py --watch on --eyes on   # 监测 + 按需观察（「看�
 - **隐私/成本**：watch 默认 off；on 时仅本地检测（不联网不落盘），会周期性占用摄像头（指示灯闪）；VLM 画面理解仍只在按需 `look()` 时发生（事件驱动/拉取式，不后台每帧烧钱）；选型零新 pip 包（venv 已有 opencv 4.13 Haar；mediapipe 镜像下载实测卡住已放弃，YuNet 模型 LFS 指针失败，detector 可注入留升级口）
 - `test_eyes_watch.py` **93/93**（状态机/采样/降级/线程/环境摘要/过期与截断/CLI/配置/横幅/桥注入/观察缓存/启动异常降级/翻转行实时打印；全隔离假摄像头+假 detector+假时钟）；真机 `eyes.py watch --duration 8`（本地采样 2 次无脸 → away）与 `voice_bridge.py --watch on --text - --fake-busy 1 --mem off --no-log`（注入 80 字 + trace 环境注入）通过；连续验收记录见 `眼睛二期验收记录.md`
 
+### 指令邮箱：执行中说的话不再只执行 A 忘了 B（v0.20.0，`command_mailbox.py` + `--mailbox on`）
+
+对标业界语音/Agent 座舱的三种语义（Queue 排队 / Steer 改口 / Cancel 取消）——以前任务执行中听到的话一律丢弃（只有停词例外），现在分三类处理：
+
+```text
+（任务 A 执行中）「电脑，打开记事本」 → [邮箱] 已排队 #1：打开记事本（当前任务结束后接力）
+（任务 A 执行中）「不对，改成打开计算器」→ [邮箱] 改口：已中止当前任务，改执行「打开计算器」（清空旧队列，新话插最前）
+（任务 A 执行中）「停止」 → [刹车] 已终止当前任务 + [邮箱] 已清空 N 条排队指令（停止=全停）
+```
+
+- **Queue 排队**：执行中听到的新指令（先过声纹门，非主人丢弃）入 FIFO 队列（默认最多 5 条，`--mailbox-max`）；当前任务结束后自动接力执行队首，并打印 `[邮箱] 接着执行刚才排队的指令：…`；口述「记住…」同样走邮箱排队
+- **Steer 改口**：句子含「不对/不是/错了/说错/改成/改为/换成/换个/应该是…」→ 判改口：先中止当前任务（并清空旧队列）再把新话排最前执行；提取新指令（「把音量改成 30」→「把音量改成 30」，句首否定「不要打开记事本，打开计算器」→「打开计算器」）；光杆否定（只说「不对」「算了」「重来」）只中止当前任务、不做新事
+- **Cancel 停止**：停词照旧即时刹车，同时清空邮箱（停止就是全停）；`[继续听...]` 提示仅在邮箱为空时打印
+- **接力轮声纹跳过**：邮箱里的指令在入队时已过声纹门，接力执行时不再重复判定（trace 声纹段 `skip / 邮箱跳过（排队时已判定）`）
+- **开关**：`--mailbox on|off`（默认 **on**）+ `--mailbox-max` + `bridge.toml: mailbox / mailbox_max`；`off` 恢复旧行为（执行中非停词丢弃 `[过滤]`）
+- `test_command_mailbox.py` **56/56**（改口判定/提取、队列边界、入队打印/插队/满员、停止清空、`Bridge.run()` 假通道端到端：排队接力 / 改口中止 / 停止清空 / off 旧行为）
+
+### 记忆写入蒸馏：先蒸馏再记忆（v0.20.0，`mem_distill.py` + `--mem-distill on`）
+
+以前每个任务完成都照抄一条 L3 进座舱库（流水账冲淡召回与预算）；现在对齐业界「写入前先蒸馏」：
+
+```text
+任务完成 → [记忆] 已入蒸馏队列（待蒸馏 3 条；不直接落库，满 8 条或会话结束自动蒸馏）
+满 8 条 / 会话结束 → LLM 蒸馏 → 去重 → 写 L1 偏好 / L2 场景技能（一次性操作丢弃，≤5 条）+ 1 条滚动压缩 L3「语音会话摘要」
+```
+
+```bash
+python mem_distill.py status            # 队列待蒸馏条数 / 旧逐任务 L3 流水条数
+python mem_distill.py list              # 看队列里有哪些经历
+python mem_distill.py dry-run           # 只调模型出候选（不写库、不消耗队列）
+python mem_distill.py apply             # 蒸馏入座舱库（成功才清已处理前缀）
+python mem_distill.py prune-l3          # 旧逐任务 L3 流水清理计划（dry-run）
+python mem_distill.py prune-l3 --apply  # 先全量备份 store → 软删旧流水 → rebuild
+```
+
+- **写入节流**：`cabin_memory.record_task` 只追加进本地 JSONL 队列（`~/.freefall-bridge/distill_queue.jsonl`，最多滚动保留 200 条），不调 LLM 不写库；满 `distill_batch`（默认 8）条或会话结束自动蒸馏
+- **蒸馏产出**：LLM 输出候选（`semantic` 偏好 / `procedural` 场景技能，一次性操作丢弃，最多 5 条）→ 与库内既有摘要做字符二元组 Jaccard 去重（≥0.55 视为重复跳过）→ 写 LMR（author=distill），另写 1 条 L3「语音会话摘要」（N 次任务、成功 M、任务名列表）
+- **失败不丢**：模型/解析失败队列保留原样等下次；`apply` 成功才清已处理前缀
+- **旧流水清理**：`prune-l3 --apply` 先把整个 store 备份到 `<data-dir>/prune-backup-<时间戳>/`，再逐条 soft-delete 旧 `author=voice-bridge` 流水并 rebuild；本机真实座舱库已执行（38 条旧流水 + 1 条测试条目清理，备份在 `data-cabin/prune-backup-20261221-204449/`）
+- **开关**：`--mem-distill on|off`（默认 **on**）、`--distill-batch`、`--distill-queue` + `bridge.toml` 同名键；`off` = 任务经历不落长期库（显式「记住…」L1 口述写入不受影响）
+- **附带修复**：同秒两次「记住」因 `pref-{秒}` 重名互相覆盖 → 改毫秒时间戳 + 重名重试
+- `test_memory_distill.py` **59/59**（队列/解析/去重/distill 失败保留/去重跳过/前缀保留/旧流水清理/桥接线/CLI，全部临时库+假 LLM）；`test_memory_policy.py` 42/42、`test_text_mode.py` 25/25
+
 ### 语音会话工作记忆（v0.10.0，指代上下文）
 
 车机记忆的灵魂：说完「打开计算器窗口」，再说「把它再放大一点」「换一个」「刚才那个」「关掉它」，现在 planner 能接得住了：
@@ -326,6 +374,12 @@ tts_provider = "auto"      # TTS 提供方：auto=edge 在线→sapi 离线降�
 # tts_voice = "zh-CN-XiaoxiaoNeural"  # 音色（edge 名称；sapi 描述子串如 Huihui）
 # tts_rate = "+0%"         # 语速（如 "+10%" / "-5%"）
 tts_interrupt = "on"       # 播报热停：播报中喊「停/别说了/闭嘴」立刻掐播报（off=播报期全静音）
+barge_in = "on"            # 播报抢话：播报中说出新指令→掐播报并转执行（off=只保留热停）
+mailbox = "on"             # 指令邮箱：执行中说的话排队接力 / 改口中止 / 「停」清空（off=旧过滤）
+mailbox_max = 5            # 邮箱最多排几条（1~20）
+mem_distill = "on"         # 记忆写入蒸馏：任务经历入队，满批或会话结束蒸馏入 L1/L2 + 摘要 L3（off=不落库）
+distill_batch = 8          # 满几条经历蒸馏一次（1~50）
+# distill_queue = ""       # 蒸馏队列 JSONL 路径（留空默认 ~/.freefall-bridge/distill_queue.jsonl）
 # trace_file = "logs/traces.jsonl"  # 编排 trace JSONL（留空：开日志写 <log-dir>/traces.jsonl）
 # stop_words = [...]       # 可选：覆盖内置停止词表
 ```
@@ -381,6 +435,8 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 - [x] 座舱↔个人记忆显式搬运（v0.17.0，add-memory-carry）：`mem_carry.py`（`status` / `personal-to-cabin` / `cabin-to-personal`），默认 dry-run、`--apply` 前备份后 rebuild、`--since/--type/--keyword` 筛选、冲突保守不覆盖、`--json` 为将来定时/实时同步留口
 - [x] 眼睛：摄像头看人 / 看页面（v0.18.0，add-eyes-ambient-vision）：`eyes.py`（`check`/`look`、本地 Haar 人脸在场检测、摄像头帧+屏幕帧多模态问答、降级）、触发词、`--eyes on` 语音入口（不污染记忆）、`--eyes-camera`
 - [x] 眼睛二期：持续在场状态机 + 环境画面注入（v0.19.0，add-eyes-presence-watch）：`eyes_watch.py`（`PresenceMachine` away↔present / `PresenceWatcher` 后台本地采样 / `AmbientContext` `[当前环境]` ≤400 字 / `watch_cli`）、`eyes.py watch`、`--watch`/`--watch-interval`/`--watch-leave-sec`/`--watch-arrive-frames`/`--eyes-context`、`[当前环境]` 注入 planner（不改记忆入参）
+- [x] 指令邮箱（v0.20.0，add-command-mailbox）：`command_mailbox.py`（Queue 排队 / Steer 改口 / Cancel 清空）+ `_mailbox_accept` / `_kick_mailbox` 接线、`--mailbox on|off`、`--mailbox-max`、接力轮声纹跳过、停止清空
+- [x] 记忆写入蒸馏（v0.20.0，add-memory-distill）：`mem_distill.py`（JSONL 队列 → 满批/会话结束 LLM 蒸馏 L1/L2 + 1 条 L3 摘要 → 去重写 LMR）、`prune-l3` 旧流水备份后软删、`--mem-distill`/`--distill-batch`/`--distill-queue`
 - [ ] 记忆自动同步（2026-12-21 正式立项 `add-memory-auto-sync`，活跃提案 0/14 待排期）：`mem_sync.py` 定期调度层（默认 off 只报告 / add-only 仅自动新增；锁 + 审计 + 计划任务；实时 Phase C 另开）
 
 ## License

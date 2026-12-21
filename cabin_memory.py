@@ -225,47 +225,38 @@ def try_remember(utter):
         return None
     if not ensure_cabin():
         return (False, content)
-    ts = int(time.time())
+    ts = int(time.time() * 1000)   # 毫秒：同一秒内连续两句「记住」不能重名（重名会覆盖前一条偏好）
     safe = _clean_lmr(content)
     try:
-        r = _run_lmr([
-            "record", "--data-dir", CABIN_DATA,
-            "--type", "semantic",
-            "--name", f"pref-{ts}",
-            "--abstract", _clean_lmr("偏好：" + safe[:60]),
-            "--conclusion", _clean_lmr("主人语音口述偏好：" + safe),
-            "--reason", "语音口述「记住」写入座舱记忆库（L1 偏好画像）",
-            "--author", "user-direct",
-        ], timeout=15)
-        if r.returncode != 0:
-            print(f"  [记忆] 落档被拒: {(r.stderr or '').strip()[:120]}", flush=True)
-            return (False, content)
-        return (True, content)
+        for attempt in range(10):
+            nm = f"pref-{ts}" if attempt == 0 else f"pref-{ts}-{attempt}"
+            if os.path.exists(os.path.join(CABIN_DATA, "store", f"semantic--{nm}.md")):
+                continue
+            r = _run_lmr([
+                "record", "--data-dir", CABIN_DATA,
+                "--type", "semantic",
+                "--name", nm,
+                "--abstract", _clean_lmr("偏好：" + safe[:60]),
+                "--conclusion", _clean_lmr("主人语音口述偏好：" + safe),
+                "--reason", "语音口述「记住」写入座舱记忆库（L1 偏好画像）",
+                "--author", "user-direct",
+            ], timeout=15)
+            if r.returncode != 0:
+                print(f"  [记忆] 落档被拒: {(r.stderr or '').strip()[:120]}", flush=True)
+                return (False, content)
+            return (True, content)
+        return (False, content)
     except Exception:
         return (False, content)
 
 
 def record_task(task, ok, seconds):
-    """任务完成后把经历（L3 episodic）落座舱库（不再写个人库）。返回 bool。"""
-    if not ensure_cabin():
-        return False
-    ts = int(time.time())
-    stamp = time.strftime("%m月%d日 %H:%M")
-    res = "成功" if ok else "失败"
-    safe_task = _clean_lmr(task)
+    """任务完成后的经历不再直接落长期库：只追加进蒸馏队列（add-memory-distill，v0.20.0）。
+    长期库只由 mem_distill.distill() 蒸馏产物写入（稳定偏好 L1 / 场景技能 L2 + 1 条 L3 批量摘要），
+    一次性操作（开窗/移窗/问时间等）不落库。返回是否已入队（bool）。"""
     try:
-        r = _run_lmr([
-            "record", "--data-dir", CABIN_DATA,
-            "--type", "episodic",
-            "--name", f"voicebridge-{ts}",
-            "--abstract", f"{stamp} 语音任务「{safe_task[:40]}」{res}",
-            "--conclusion", f"语音指令「{safe_task}」执行{res}，耗时 {seconds:.0f} 秒",
-            "--reason", "voice-bridge 自动落档：任务执行结果（座舱库 L3 经历）",
-            "--author", "voice-bridge",
-        ], timeout=15)
-        if r.returncode != 0:
-            print(f"  [记忆] 落档被拒: {(r.stderr or '').strip()[:120]}", flush=True)
-            return False
+        import mem_distill as md
+        md.append_experience(task, ok, seconds)
         return True
     except Exception:
         return False

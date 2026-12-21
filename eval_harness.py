@@ -114,6 +114,7 @@ def _run_step(case_name, idx, step, cabin):
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env["FREEFALL_CABIN_DATA"] = os.path.join(cabin, "data-cabin")
+    env["FREEFALL_DISTILL_QUEUE"] = os.path.join(cabin, "distill_queue.jsonl")  # 隔离写入蒸馏队列，不碰真实 ~/.freefall-bridge
     env.pop("TOKEN_PLAN_API_KEY", None)   # 文字座舱 fake-busy 不需要 key
     env.update(step.get("env") or {})
     cmd = [sys.executable, VB, "--no-log", "--no-vp", "--trace-file", trace_file] + list(step["args"])
