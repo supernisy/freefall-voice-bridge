@@ -89,5 +89,12 @@ tts_interrupt = "on"
 # 播报中抢话执行（add-voice-barge-in）：播报时说出非停词的新指令（自动剥掉自己播报的回声）→ 立刻掐掉播报
 #   并把这句话送进正常链路（闸门→记忆→执行→播报）；需 tts_interrupt = "on"；off = 只保留热停（停词掐播报）
 barge_in = "on"
+# 眼睛（add-eyes-ambient-vision）：on = 允许语音指令「看看我/看看屏幕/用眼睛看一下」→ 按需抓一帧摄像头
+#   (+当前屏幕截图) → 本地人脸在场检测 + 多模态视觉问答（复用 planner 模型/网关 qwen3.8-flash）；
+#   不常驻、不录视频、不落盘、不污染记忆；off = 关闭（默认，「看看我」当普通任务交给 planner）
+#   依赖：opencv-python-headless（缺失时眼睛报错提示、不影响其它功能）
+eyes = "off"
+# 摄像头设备号（默认 0；多摄像头可改 1）
+eyes_camera = 0
 # 编排 trace JSONL 路径（可选；留空时开日志则写 <log-dir>/traces.jsonl，--no-log 不写）
 # trace_file = "logs/traces.jsonl"

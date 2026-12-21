@@ -24,6 +24,8 @@
             播报出口可插拔（--announce console|tts|off）：tts 真说出口（tts_providers.py：edge 在线 / sapi 离线）
             播报热停：播报中半开耳朵，喊「停/别说了/闭嘴」短句立刻掐掉播报（--tts-interrupt on|off）
             播报抢话：播报中听到非停词新指令（自动剥掉播报回声）→ 掐播报并转执行（--barge-in on|off）
+            眼睛（v0.18.0，--eyes on）：句首「看看我/看看屏幕/用眼睛看一下」→ 按需抓一帧摄像头+屏幕
+                  → 本地 Haar 人脸在场 + 多模态视觉问答（eyes.py；默认 off、不常驻不落盘不污染记忆）
 ```
 
 设计原则：**能在本地规则解决的绝不进模型**——闸门、安全确认（decider=local）、
@@ -225,6 +227,24 @@ python mem_carry.py cabin-to-personal --apply    # 座舱库 → 个人库：只
 - **面向将来自动同步**：`--json` 输出（`status` 概览 / 计划 `{direction, counts, items, applied}`），计划与执行分离、幂等、非交互——将来接定期/实时同步在外面加调度即可，本期不做
 - `test_memory_carry.py` 82/82（计划/筛选/冲突/落盘幂等/备份失败不写/rebuild 参数/CLI；全用临时目录不碰真实库）
 
+### 眼睛：摄像头看人 / 看页面（v0.18.0，`eyes.py` + `--eyes on`）
+
+给电脑装上「定点观察」的眼睛——只在显式说「看看我 / 看看屏幕 / 用眼睛看一下」时才按需抓一帧（不常驻、不录视频、不落盘、不污染记忆）：
+
+```bash
+python eyes.py check                     # 自检：摄像头抓帧 + 本地人脸检测（不联网）
+python eyes.py look                      # 抓一帧摄像头 + 当前屏幕 → 多模态问答（打印回答）
+python eyes.py look --question "我穿什么颜色的衣服" --json
+python voice_bridge.py --eyes on         # 语音入口：说「电脑，看看我」「电脑，看看屏幕」即可
+```
+
+- **本地在场检测**：OpenCV Haar 人脸级联（纯 CPU 无云）→ 人脸数 / 最大人脸占比 / 是否在场（≥1% 画面）；`eyes.py check` 可直接看
+- **看页面 + 环境**：摄像头帧（640 长边 JPEG）+ 当前屏幕截图（1280 长边）一起送多模态问答；默认复用 planner 配置（`qwen3.8-flash` / Token Plan 网关 / `TOKEN_PLAN_API_KEY`），`--model` / `--base-url` 可覆盖
+- **降级**：摄像头坏只问屏幕、屏幕坏只问摄像头、都不可用报错不崩；opencv 缺失给安装提示（`opencv-python-headless`；本机可复用 cp37-abi3 wheel 4.13.0 到 venv）
+- **语音入口与隐私边界**：`--eyes on`（或 `bridge.toml` `eyes = "on"`；默认 **off**）；声纹通过后才分流；只走「抓帧→在场→问答→播报」，**不召回/不落档记忆、不执行桌面操作**；`--eyes off` 时「看看我」照常交给 planner
+- **触发词**：「看看我 / 看看屏幕 / 看看画面 / 看看周围 / 用眼睛看一下 / 你看到我了吗 / 你在看什么…」；「看看我的文件」「眼睛疼」不触发
+- `test_eyes.py` **84/84**（触发词 / 在场阈值 / 请求体与响应解析 / 降级 / CLI / 语音桥集成全部隔离注入，不碰真摄像头不联网）；真机实测 `eyes.py check`/`look` 与 `voice_bridge.py --eyes on --text "电脑，看看我"` 均成功（本地人脸检测 + 多模态回答 + 播报 + 编排 `眼睛观察`）
+
 ### 语音会话工作记忆（v0.10.0，指代上下文）
 
 车机记忆的灵魂：说完「打开计算器窗口」，再说「把它再放大一点」「换一个」「刚才那个」「关掉它」，现在 planner 能接得住了：
@@ -336,6 +356,8 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 - [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`
 - [x] 播报抢话（v0.16.0，add-voice-barge-in）：播报中说出非停词新指令 → 剥播报回声 → 掐播报并转执行（`echo_residual` + `--barge-in on|off`）；尾巴期接续 / delta 静默兜底 / 抢话轮次声纹跳过
 - [x] 座舱↔个人记忆显式搬运（v0.17.0，add-memory-carry）：`mem_carry.py`（`status` / `personal-to-cabin` / `cabin-to-personal`），默认 dry-run、`--apply` 前备份后 rebuild、`--since/--type/--keyword` 筛选、冲突保守不覆盖、`--json` 为将来定时/实时同步留口
+- [x] 眼睛：摄像头看人 / 看页面（v0.18.0，add-eyes-ambient-vision）：`eyes.py`（`check`/`look`、本地 Haar 人脸在场检测、摄像头帧+屏幕帧多模态问答、降级）、触发词、`--eyes on` 语音入口（不污染记忆）、`--eyes-camera`
+- [ ] 记忆自动同步（2026-12-21 正式立项 `add-memory-auto-sync`，活跃提案 0/14 待排期）：`mem_sync.py` 定期调度层（默认 off 只报告 / add-only 仅自动新增；锁 + 审计 + 计划任务；实时 Phase C 另开）
 
 ## License
 

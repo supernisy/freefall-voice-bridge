@@ -1,6 +1,6 @@
 """
 direct voice control bridge — 对着麦克风说话，直接驱动 freefall 执行。
-版本 0.16.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
+版本 0.18.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
 
 输入层细分（split-input-layer）：耳朵 = 可插拔 ASR 通道（asr_providers.py）
   - dashscope（默认）：Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
@@ -32,6 +32,8 @@ direct voice control bridge — 对着麦克风说话，直接驱动 freefall �
       （分块播放 + stop 事件 ~0.1-0.25s 生效；自带播报回声排除，不误掐自己）；--tts-interrupt on|off
   - 播报抢话（add-voice-barge-in）：播报中听到非停词的新指令（且不是自己播报的回声）→ 立刻打断播报
       并把这句话送进正常链路（闸门→记忆→执行→播报），不用等念完；--barge-in on|off（默认 on）
+  - 眼睛（add-eyes-ambient-vision）：--eyes on 时，句首说「看看我/看看屏幕/用眼睛看一下」→ 按需抓一帧
+      摄像头(+当前屏幕截图) → 本地人脸在场检测 + 多模态视觉问答 → 播报；不常驻不落盘不污染记忆
 
 用法：
   python voice_bridge.py                    # 真麦克风，真执行 (--live)
@@ -60,6 +62,7 @@ from harness import (Harness, get_announcer, announce_names, ECHO_TAIL_SEC,
                      hot_stop_hit, echo_like, echo_residual, BARGE_MIN_CHARS,
                      MSG_MAX as _ANN_MSG_MAX, HOT_STOP_SWALLOW_SEC)
 from tts_providers import provider_names as tts_provider_names, normalize_rate, DEFAULT_TTS_PROVIDER
+import eyes as eyes_mod  # 眼睛（add-eyes-ambient-vision）：摄像头 + 屏幕视觉问答（cv2/PIL 懒加载）
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREEFFALL_DIR = os.path.join(HERE, "src-freefall")
@@ -768,6 +771,49 @@ class Bridge:
         except Exception:
             pass
 
+    async def _run_eyes(self, text, trace):
+        """眼睛观察分支（add-eyes-ambient-vision）：抓一帧摄像头（+屏幕）→ 本地在场 → 多模态问答 → 播报。
+        只由 --eyes on + 句首观察指令 + 声纹通过后进入；不召回/不落档记忆库，不执行桌面操作。"""
+        t0 = time.time()
+        self.t0 = t0
+        with trace.stage("hand") as hsp:
+            hsp.note = "眼睛观察"
+            try:
+                res = await asyncio.to_thread(self._eyes_observe, text)
+            except Exception as e:
+                res = {"ok": False, "answer": "", "presence": None,
+                       "errors": {"all": f"{type(e).__name__}: {e}"}, "frames": [], "ms": 0}
+            if res.get("frames"):
+                hsp.note = "眼睛观察(" + "+".join(res["frames"]) + ")"
+        presence = res.get("presence")
+        errors = res.get("errors") or {}
+        if presence is not None:
+            print(f"  [眼睛] {eyes_mod.presence_summary(presence)}", flush=True)
+        elif errors.get("camera"):
+            print(f"  [眼睛] 摄像头不可用：{errors['camera']}", flush=True)
+        if errors.get("screen"):
+            print(f"  [眼睛] 屏幕截图不可用：{errors['screen']}", flush=True)
+        if res.get("ok"):
+            answer = str(res.get("answer") or "").strip()
+            print(f"  [眼睛] 回答：{answer[:400]}", flush=True)
+            trace.set_outcome("眼睛观察")
+            await self._announce(trace, f"眼睛看到：{answer}" if answer else "眼睛没看清")
+        else:
+            why = errors.get("vision") or errors.get("all") or "未知错误"
+            print(f"  [眼睛] 没看成：{why}", flush=True)
+            trace.set_outcome("眼睛不可用")
+            await self._announce(trace, f"眼睛没看成：{why}")
+        self.last_end = time.time()
+        print("[继续听...]", flush=True)
+
+    def _eyes_observe(self, text):
+        """调 eyes.look（独立方法便于单测替换 eyes_mod.look）：复用 planner 的模型/网关/key。"""
+        cam = eyes_mod.make_camera(int(getattr(self.args, "eyes_camera", 0) or 0))
+        return eyes_mod.look(
+            text, camera=cam, screen=True,
+            model=PLANNER_MODEL, base_url=PLANNER_BASE_URL,
+            api_key=os.environ.get(PLANNER_KEY_ENV) or os.environ.get(DEFAULT_PLANNER_KEY_ENV, ""))
+
     async def _run_task(self, cleaned, src="", trace=None):
         """执行一个已过闸门的任务（声纹门 → 口述记住 → 召回记忆 → 执行 → 播报 → 落档）。
         identity: owner（默认/声纹判主人或未注册）| guest（声纹判非主人 → 不执行且记忆零注入）
@@ -817,6 +863,11 @@ class Bridge:
                 print("  [提示] 已取消待执行任务（尚未开始执行）", flush=True)
                 return
             print(f"[听懂] {cleaned}", flush=True)
+            # 眼睛（add-eyes-ambient-vision）：--eyes on + 句首观察指令 → 抓一帧摄像头(+屏幕)视觉问答
+            # 声纹已通过；不召回/不落档记忆库、不执行桌面操作（不污染记忆）；--eyes off 时不进入
+            if getattr(self.args, "eyes", "off") == "on" and eyes_mod.is_eyes_request(cleaned):
+                await self._run_eyes(cleaned, trace)
+                return
             mem_on = self.args.mem != "off"
             # 记忆段：口述「记住…」写 L1 / 执行前召回 L1~L3(+L4) / 会话工作记忆打包
             remember_res = None
@@ -1093,6 +1144,10 @@ class Bridge:
                 print(f"[TTS] 播报出口=tts 提供方={desc}；播报期间耳朵静默防回声、{intr}（--announce off 关闭）", flush=True)
         except Exception:
             pass
+        if getattr(self.args, "eyes", "off") == "on":
+            print(f"[眼睛] 开：句首说「看看我 / 看看屏幕 / 用眼睛看一下」→ 摄像头(设备 "
+                  f"{getattr(self.args, 'eyes_camera', 0)}) + 屏幕截图送视觉问答"
+                  f"（按需抓一帧，不常驻不落盘；opencv 缺失会提示）", flush=True)
 
     async def _run_text(self):
         """文字输入模式（add-text-input-mode）：打字即「你说的话」。
@@ -1622,6 +1677,18 @@ def apply_settings(args, cfg):
     if bi is None:
         bi = cfg.get("barge_in", "on")
     args.barge_in = "off" if str(bi).strip().lower() in ("off", "false", "0", "no", "关") else "on"
+    # 眼睛（add-eyes-ambient-vision）：on|off（默认 off）；句首「看看我/看看屏幕」→ 摄像头+屏幕视觉问答
+    ev = getattr(args, "eyes", None)
+    if ev is None:
+        ev = cfg.get("eyes", "off")
+    args.eyes = "on" if str(ev).strip().lower() in ("on", "true", "1", "yes", "开") else "off"
+    ec = getattr(args, "eyes_camera", None)
+    if ec is None:
+        ec = cfg.get("eyes_camera", 0)
+    try:
+        args.eyes_camera = int(ec)
+    except (TypeError, ValueError):
+        args.eyes_camera = 0
     return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
             "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
             "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi, "mem": args.mem,
@@ -1633,7 +1700,8 @@ def apply_settings(args, cfg):
             "planner_key_env": PLANNER_KEY_ENV, "skydive_cmd": args.skydive_cmd,
             "harness": args.harness, "announce": args.announce, "trace_file": args.trace_file,
             "tts_provider": args.tts_provider, "tts_voice": args.tts_voice, "tts_rate": args.tts_rate,
-            "tts_interrupt": args.tts_interrupt, "barge_in": args.barge_in}
+            "tts_interrupt": args.tts_interrupt, "barge_in": args.barge_in,
+            "eyes": args.eyes, "eyes_camera": args.eyes_camera}
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1706,6 +1774,9 @@ def main():
                     help="播报热停(默认 bridge.toml 或 on)：播报时喊「停/别说了/闭嘴」立刻掐掉播报；off 关闭")
     ap.add_argument("--barge-in", choices=("on", "off"), default=None,
                     help="播报中抢话(默认 bridge.toml 或 on)：TTS 播报时说出新指令→打断播报并执行；off 只保留热停")
+    ap.add_argument("--eyes", choices=("on", "off"), default=None,
+                    help="眼睛(默认 bridge.toml 或 off)：on 时句首说「看看我/看看屏幕/用眼睛看一下」→ 抓一帧摄像头(+屏幕)视觉问答并播报")
+    ap.add_argument("--eyes-camera", type=int, default=None, help="摄像头设备号(默认 bridge.toml 或 0)")
     ap.add_argument("--trace-file", default=None,
                     help="编排 trace JSONL 路径(默认：开日志时写 <log-dir>/traces.jsonl；--no-log 则不写)")
     ap.add_argument("--no-log", action="store_true", help="关闭会话日志落盘")
@@ -1731,7 +1802,7 @@ def main():
               f"asr={eff['asr']} planner={eff['planner_model']} "
               f"workmem={eff['workmem']}({eff['workmem_turns']}轮/{eff['workmem_ttl']:.0f}s) "
               f"executor={eff['executor']} harness={eff['harness']} announce={ann_disp} "
-              f"停止词={eff['stop_words']}个", flush=True)
+              f"eyes={eff['eyes']} 停止词={eff['stop_words']}个", flush=True)
     try:
         asyncio.run(Bridge(args).run())
         print("[退出] 会话正常结束")

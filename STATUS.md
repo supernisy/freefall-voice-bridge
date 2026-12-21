@@ -18,6 +18,7 @@
 | `tts-hotstop` | 播报热停（v0.15.0，`--tts-interrupt`）：播报中半开耳朵听短句停词（停/别说了/闭嘴…）立刻掐播报（分块播放 + stop 事件 0.1~0.25s）；回声排除 `echo_like` 不误掐自己；热停后吞句窗 1.5s 防回灌；`·热停` 入 trace | ✅ 已交付 |
 | `voice-barge-in` | 播报抢话（v0.16.0，`--barge-in`）：播报中听到非停词新指令（`echo_residual` 剥播报回声）→ 掐播报并转执行；静默兜底（无 completed）；尾巴期接续不打断；广播 note `·抢话`；抢话轮次声纹跳过 | ✅ 已交付 |
 | `memory-carry` | 座舱 ↔ 个人记忆显式搬运（v0.17.0，`mem_carry.py`）：`status` + `personal-to-cabin` / `cabin-to-personal`；默认 dry-run，`--apply` 写前全量备份 + 写后 rebuild；`--since/--type/--keyword` 筛选；冲突保守（管家层永不覆盖 / 个人库优先）；幂等；`--json` 为将来定期/实时自动同步留调度口 | ✅ 已交付 |
+| `eyes-vision` | 眼睛：摄像头看人/看页面（v0.18.0，`eyes.py` + `--eyes on`）：`Cv2Camera` 按需抓帧 640 JPEG、本地 Haar 人脸在场检测（faces/face_ratio/present）、`grab_screen_jpeg` 1280、多模态问答（摄像头帧+屏幕帧→qwen3.8-flash 网关）、`look()` 降级不崩、触发词（看看我/看看屏幕…排除看看我的文件/眼睛疼）、CLI `check`/`look`；语音入口声纹后分流、**不召回/不落档记忆**、不执行桌面操作；默认 off | ✅ 已交付 |
 
 ## 📋 待办需求（进度实时更新）
 
@@ -39,9 +40,17 @@
 | 14 | `add-tts-announcer` | 播报接真实 TTS（v0.14.0）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + LRU 缓存 + 失败兜底）；`TtsAnnouncer`（`--announce tts`，保留 `[播报]` 文本 + 真出声）；`--tts-provider`/`--tts-voice`/`--tts-rate` + toml；播报期间耳朵静音防回声；`register_announcer` 自定义出口。**已实现+验证 ✅（41/41 单测 + SAPI/edge 真实出声 + 本地 ASR 音频链路端到端 + 既有单测与评测全过；已归档）** | tts-announcer | — | 9/9 |
 | 15 | `add-tts-hotstop` | 播报热停（v0.15.0）：播报中半开耳朵 + 短句停词立刻掐播报；`play_clip` 分块播放可被 `stop_event` 打断（0.1~0.25s）+ `TtsAnnouncer.stop()`（合成期/播放期均可掐、热停无尾巴）；`hot_stop_hit` / `echo_like` 防误触与不误掐自己；热停后 1.5s 吞句窗防残余回灌；`--tts-interrupt on|off` + toml；横幅提示。**已实现+验证 ✅（56/56 单测 + 假 ASR 端到端播报 1015ms 掐断对照 3973ms + 本地 ASR+sapi 链路 + 既有单测与评测全过；已归档）** | tts-hotstop | — | 9/9 |
 | 16 | `add-voice-barge-in` | 播报中抢话执行（v0.16.0）：播报中听到非停词新指令 → 掐播报并转执行；`echo_residual` 剥播报回声（混合「已停止任务打开计算器」→ 只剩指令）；残余停词转热停；播报中 `ann.stop()` / 尾巴期接续不打断；delta 静默兜底（completed 不来）；`·抢话` 入 broadcast note；抢话轮次声纹段 skip（混回声）；`--barge-in on|off` + toml；横幅提示。**已实现+验证 ✅（54/54 单测含 `Bridge.run()` 假通道端到端；全量回归全过；已归档）** | voice-barge-in | — | 13/13 |
-| 17 | `add-memory-carry` | 座舱 ↔ 个人记忆显式搬运（v0.17.0）：`mem_carry.py`——`status` 概览/差异；`personal-to-cabin`（补新进背景底库、`--update` 刷新已有副本、座舱管家层同名永不覆盖）；`cabin-to-personal`（只搬管家层、背景副本不反向搬、同名个人库优先、`--force` 才覆盖）；筛选 `--since/--type/--keyword`；默认 dry-run，`--apply` 写前全量备份 + 写后 rebuild；幂等；`--json` 留调度口。**已实现+验证 ✅（82/82 单测全用临时库；真实库 dry-run：个人→座舱补新 14（dsh 13/workbuddy 1）、座舱→个人可搬 25（voice-bridge）、同名 741 全一致、冲突 0；真实库未落盘；已归档）** | memory-carry | — | 4/4 |
+| 17 | `add-memory-carry` | 座舱 ↔ 个人记忆显式搬运（v0.17.0）：`mem_carry.py`——`status` 概览/差异；`personal-to-cabin`（补新进背景底库、`--update` 刷新已有副本、座舱管家层同名永不覆盖）；`cabin-to-personal`（只搬管家层、背景副本不反向搬、同名个人库优先、`--force` 才覆盖）；筛选 `--since/--type/--keyword`；默认 dry-run，`--apply` 写前全量备份 + 写后 rebuild；幂等；`--json` 留调度口。**已实现+验证 ✅（82/82 单测全用临时库；2026-12-21 真实库已双向 `--apply`：个人 757→782 / 座舱 766→782，差异 0、冲突 0，备份在两边 `carry-backup/`；已归档）** | memory-carry | — | 4/4 |
+| 18 | `add-memory-auto-sync` | 记忆自动同步（**2026-12-21 正式立项，活跃提案，0/14 未开工**）：在 `mem_carry.py` 计划层之上加 `mem_sync.py` 调度——定期 `once`/`run`、`sync.toml` 配置（`auto_apply=off` 默认只报告 / `add-only` 仅自动新增）、`update`/`force`/`conflict` 永留人工、文件锁互斥、`<data-dir>/sync/audit.jsonl` 审计、`--json`、Windows 计划任务；实时同步 Phase C 另开提案 | memory-auto-sync | `add-memory-carry`（已交付） | 0/14 |
+| 19 | `add-eyes-ambient-vision` | 眼睛：摄像头看人/看页面（v0.18.0）：`eyes.py`——`Cv2Camera` 按需抓帧（640 JPEG，DSHOW 优先，失败 `EyesUnavailable`）；本地 Haar 在场检测（faces/face_ratio/present，阈值 1%，detector 可注入）；屏幕截图 1280；多模态问答（`image_url` data URL 摄像头+屏幕→复用 planner `qwen3.8-flash` 网关）；`look()` 降级（摄像头坏只看屏/屏幕坏只看摄像头/双坏 ok=False）；触发词 `is_eyes_request`；CLI `check`/`look`（`--json`）；`--eyes on|off`（默认 off）+ `--eyes-camera` + toml + 横幅；语音入口声纹后分流（`_run_eyes`：打印 `[眼睛]` + 播报 + trace `眼睛观察`，不召回/不落记忆、不执行桌面操作）。**已实现+验证 ✅（84/84 全隔离单测；真机：check 640x480+Haar、look 多模态描述白毛衣/背包/屏幕窗口、`--eyes on --text "电脑，看看我"` 端到端 7.9s；全量回归全过）** | eyes-vision | — | 13/13 |
 
-> #1~#17 全部实现并验证完成、全部 openspec 归档（#1/#2/#4 已真麦 + 真人声纹实测通过；#17 真实库仅 dry-run 未落盘，等用户点头再 `--apply`）。文字座舱已就绪：后续开发可直接用 `--text` 纯文字驱动；输入层已细分（可切本地/云端通道、可接新 AI）；每句有编排耗时账单（`[编排]` / `[编排汇总]` / `eval_harness.py`）；播报可切真实 TTS（`--announce tts`，edge/sapi 自动降级），播报中喊「停」可热停（`--tts-interrupt`），播报中说新指令可抢话执行（`--barge-in`）；两库记忆可显式搬运（`mem_carry.py`，默认只看计划）。
+> #1~#19 已交付（#18 `add-memory-auto-sync` 是唯一活跃提案 0/14 待排期；其余全部归档）。文字座舱已就绪：后续开发可直接用 `--text` 纯文字驱动；输入层已细分（可切本地/云端通道、可接新 AI）；每句有编排耗时账单（`[编排]` / `[编排汇总]` / `eval_harness.py`）；播报可切真实 TTS（`--announce tts`，edge/sapi 自动降级），播报中喊「停」可热停（`--tts-interrupt`），播报中说新指令可抢话执行（`--barge-in`）；两库记忆可显式搬运（`mem_carry.py`，默认只看计划）；眼睛可按需看人/看页面（`--eyes on`，`eyes.py`）。
+
+## ⏳ 已立项待开发（活跃提案）
+
+| 提案 | 一句话 | 进度 |
+|---|---|---|
+| `add-memory-auto-sync` | 记忆定期同步调度层（`mem_sync.py`：默认 off 只报告、add-only 仅自动新增；锁 + 审计 + 计划任务；实时同步另开） | 0/14 |
 
 ## ⏭️ 后续路线（未立项，等用户点名）
 
@@ -49,8 +58,8 @@
 |---|---|
 | 更多 TTS 提供方 | 契约/注册表已留（`tts_providers.py`）；接 GPT-SoVITS / CosyVoice 等只需注册提供方 + `--tts-provider` |
 | **嘴巴（自然语音输出）** | 「把文字转语音反向走」做成像人的嘴：现有 TTS 仅播报任务结果（单句）；需流式边生成边播、多轮对话式回应/音色语气；播报中任意新话打断已由 v0.16.0 抢话执行补上；沿用 `tts_providers.py` 契约。2026-12-20 记为待办 |
-| **眼睛（摄像头感知）** | 摄像头「看人 + 看页面」：在场/身份/注意力/表情等人侧感知 + 真实环境画面，和屏幕截图一起作为视觉输入（现在只有屏幕截图链路）；需先调研本机摄像头采集与隐私边界。2026-12-20 记为待办 |
-| **记忆自动同步（定期/实时，未立项）** | 2026-12-21 口径：调试期先隔离、只做人工显式搬运（v0.17.0 `mem_carry.py`：默认 dry-run、幂等、`--json`、计划/执行分离）；未来在计划层之上接定期或事件触发调度（目标：电脑既是智能座舱又是记得你操作的个人管家）；本期不做自动同步 |
+| **眼睛（已交付 v0.18.0，可继续演进）** | 已做：按需抓一帧摄像头 + 屏幕截图 → 本地 Haar 在场检测 + 多模态问答（`--eyes on`；默认 off）。后续可加：持续视频流/实时在场状态机、表情/身份（声纹已有）、把环境画面每轮注入 freefall planner、活体检测 |
+| **记忆自动同步（已立项 `add-memory-auto-sync`）** | 2026-12-21 口径：调试期先隔离、只做人工显式搬运（v0.17.0 `mem_carry.py`，已真实落盘对齐 782/782）；同日正式立项 `add-memory-auto-sync`（活跃提案 0/14）：未来在计划层之上接定期或事件触发调度（默认只报告 / `add-only` 仅自动新增，update/conflict 留人工；锁 + 审计 + 计划任务；实时 Phase C 另开提案） |
 | 真麦人工复核（暂缓） | #1/#2/#4 已真麦实测通过；用户 2026-12-21 暂不便录音，剩余真机长时验证（含抢话真麦）等方便时再补 |
 
 ## 常用命令
