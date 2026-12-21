@@ -20,6 +20,7 @@
 | `memory-carry` | 座舱 ↔ 个人记忆显式搬运（v0.17.0，`mem_carry.py`）：`status` + `personal-to-cabin` / `cabin-to-personal`；默认 dry-run，`--apply` 写前全量备份 + 写后 rebuild；`--since/--type/--keyword` 筛选；冲突保守（管家层永不覆盖 / 个人库优先）；幂等；`--json` 为将来定期/实时自动同步留调度口 | ✅ 已交付 |
 | `eyes-vision` | 眼睛：摄像头看人/看页面（v0.18.0，`eyes.py` + `--eyes on`）：`Cv2Camera` 按需抓帧 640 JPEG、本地 Haar 人脸在场检测（faces/face_ratio/present）、`grab_screen_jpeg` 1280、多模态问答（摄像头帧+屏幕帧→qwen3.8-flash 网关）、`look()` 降级不崩、触发词（看看我/看看屏幕…排除看看我的文件/眼睛疼）、CLI `check`/`look`；语音入口声纹后分流、**不召回/不落档记忆**、不执行桌面操作；默认 off | ✅ 已交付 |
 | `eyes-presence-watch` | 眼睛二期：持续在场状态机 + 环境画面注入（v0.19.0，`eyes_watch.py` + `--watch on`）：后台每 2s 本地 Haar 人脸检测判 `away↔present`（连续 2 帧确认 / 12s 无人离开；不联网不落盘不写记忆）；`AmbientContext` 生成 ≤400 字 `[当前环境]`（在场/离开/未见/摄像头不可用 + 120s 事件 + 15min 内最近观察）注入 planner（`--eyes-context auto|on|off`）；`eyes.py watch` CLI；异常降级不崩；默认 off | ✅ 已交付 |
+| `fix-live-mic-reliability` | 真机验收修复（2026-12-21）：实时 ASR 空闲 120s 保活重建 + 断线/发送失败自动重连（`--asr-idle-reconnect` / `bridge.toml asr_idle_reconnect_sec`）+ 主循环异常兜底；声纹旁路 `cur_utt` 全部 `.copy()`（sounddevice 回调缓冲复用别名）+ 判定按缓冲样本数 ≥0.5s + 消费后清空；语音桥监测翻转 `event_line` 实时打印。**已实现+验证 ✅（asr_reconnect 18/18、vp_gate 31/31、eyes_watch 93/93、barge 54/54；真麦静置 1h52m 未断、主人声纹 0.718/0.676/0.718、`present（arrive）` 启动即打印；验收记录 `眼睛二期验收记录.md`）**；眼睛二期验收：幕 0/1/3 通过，幕 2/4/5 待按剧本复测（见验收记录） | audio-ingestion / voice-gate / eyes-presence-watch | — | 10/10 |
 
 ## 📋 待办需求（进度实时更新）
 

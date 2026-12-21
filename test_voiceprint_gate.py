@@ -244,5 +244,55 @@ chk("假任务结束（被刹车终止）" in out and "任务失败（退出码"
 chk(b.harness.turns[-1].outcome == "任务失败" and b.busy is False and b.proc is None,
     "假任务被刹：编排记任务失败、busy/proc 复位")
 
+# 9. 缓冲别名回归（2026-12-21 真麦实测）：sounddevice 回调的 indata 是复用缓冲，
+#    cur_utt 若存视图 → 所有块都指向最后一帧 → 声纹判定的是静音尾帧（主人连续 sim=0.619 被误拦）
+b = mkbridge()
+reuse = np.zeros((FR, 1), dtype=np.float32)  # 模拟同一个复用缓冲
+for i in range(8):
+    reuse[:] = 0.05 + i * 0.01  # 每帧往同一块内存写不同值
+    b.mic_cb(reuse, FR, None, None)
+chk(len(b.cur_utt) >= 8, f"缓冲复用：累积 8 块（实际 {len(b.cur_utt)}）")
+vals = [float(x[0]) for x in b.cur_utt[:8]]
+chk(len(set(vals)) == 8 and abs(vals[0] - 0.05) < 1e-6,
+    f"缓冲复用：每块保留各自历史值、不被后帧覆盖（{vals[:3]}…）")
+chk([float(x[0]) for x in b.cur_utt[:8]] == vals,
+    "缓冲复用：cur_utt 各块不共享内存（append 前已 copy）")
+
+# 10. completed 早于 VAD 静音释放（cur_utt_ready 还是 False，但缓冲已 ≥0.5s）→ 仍要过声纹门
+b = mkbridge()
+b.execute = lambda text: 0
+b.vp_prof = {"emb": np.zeros(256), "threshold": 0.62}
+b.cur_utt = [np.full(vb.SR, 0.01, dtype=np.float32)]
+b.cur_utt_ready = False
+seen10 = {}
+
+
+def fake_vp10(audio, sr=16000, profile=None):
+    seen10["n"] = len(audio)
+    return True, 0.81, "主人"
+
+
+vb.vp_check = fake_vp10
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    asyncio.run(b._run_task("打开记事本", "麦克风"))
+out = buf.getvalue()
+chk(seen10.get("n") == vb.SR, "早到 completed：按缓冲样本数判定并拿到 1.0s 音频（不再跳过声纹门）")
+chk("[声纹] 主人(sim=0.810" in out and b.cur_utt == [] and b.cur_utt_ready is False,
+    "早到 completed：声纹判定执行、消费后清空缓冲（防残留音频误判下一句）")
+
+# 11. 短于 0.5s 的缓冲 + ready=False → 跳过声纹门（不判短句，也不拿旧缓冲）
+b = mkbridge()
+b.execute = lambda text: 0
+b.vp_prof = {"emb": np.zeros(256), "threshold": 0.62}
+b.cur_utt = [np.zeros(FR * 2, dtype=np.float32)]  # 0.16s
+b.cur_utt_ready = False
+called11 = []
+vb.vp_check = lambda audio, sr=16000, profile=None: (called11.append(1) or True, 0.9, "主人")
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    asyncio.run(b._run_task("打开记事本", "文字"))
+chk(not called11, "短缓冲(<0.5s)：不调声纹判定（放行走后续闸门）")
+
 print(f"\n{passed}/{passed + failed} 通过")
 sys.exit(0 if failed == 0 else 1)

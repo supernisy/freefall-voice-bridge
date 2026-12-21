@@ -266,7 +266,7 @@ python voice_bridge.py --watch on --eyes on   # 监测 + 按需观察（「看�
 - **注入位置**：`_run_task` 记忆段把 `[当前环境]` 放在 `[本次任务]` 之前（顺序：环境 → 会话上下文 → 相关记忆 → 本次任务），打印 `[眼睛] 环境上下文注入 planner（N 字）`，trace 记忆段 note 记「环境注入」
 - **开关**：`--watch on|off`（默认 **off**）、`--watch-interval`（默认 2.0）、`--watch-leave-sec`（默认 12.0）、`--watch-arrive-frames`（默认 2）、`--eyes-context auto|on|off`（默认 **auto** = eyes 或 watch 开时注入）；`bridge.toml` 同名键；CLI > toml > 默认；非法值回退
 - **隐私/成本**：watch 默认 off；on 时仅本地检测（不联网不落盘），会周期性占用摄像头（指示灯闪）；VLM 画面理解仍只在按需 `look()` 时发生（事件驱动/拉取式，不后台每帧烧钱）；选型零新 pip 包（venv 已有 opencv 4.13 Haar；mediapipe 镜像下载实测卡住已放弃，YuNet 模型 LFS 指针失败，detector 可注入留升级口）
-- `test_eyes_watch.py` **91/91**（状态机/采样/降级/线程/环境摘要/过期与截断/CLI/配置/横幅/桥注入/观察缓存/启动异常降级；全隔离假摄像头+假 detector+假时钟）；真机 `eyes.py watch --duration 8`（本地采样 2 次无脸 → away）与 `voice_bridge.py --watch on --text - --fake-busy 1 --mem off --no-log`（注入 80 字 + trace 环境注入）通过
+- `test_eyes_watch.py` **93/93**（状态机/采样/降级/线程/环境摘要/过期与截断/CLI/配置/横幅/桥注入/观察缓存/启动异常降级/翻转行实时打印；全隔离假摄像头+假 detector+假时钟）；真机 `eyes.py watch --duration 8`（本地采样 2 次无脸 → away）与 `voice_bridge.py --watch on --text - --fake-busy 1 --mem off --no-log`（注入 80 字 + trace 环境注入）通过；连续验收记录见 `眼睛二期验收记录.md`
 
 ### 语音会话工作记忆（v0.10.0，指代上下文）
 

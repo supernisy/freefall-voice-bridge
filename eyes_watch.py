@@ -235,6 +235,16 @@ def _hms(ts):
         return "--:--:--"
 
 
+def event_line(kind, snap):
+    """状态翻转 → 一行终端文本（eyes.py watch 与语音桥监测共用同一格式）。"""
+    snap = snap if isinstance(snap, dict) else {}
+    ts = snap.get("since")
+    faces = int(snap.get("faces") or 0)
+    extra = f"，人脸 {faces}" if faces else ""
+    return (f"[眼睛] {_hms(float(ts if ts is not None else time.time()))} "
+            f"状态 → {snap.get('state')}（{kind}{extra}）")
+
+
 def _presence_lines(snap, now):
     """状态机快照 → 中文描述行。"""
     lines = []
@@ -372,9 +382,7 @@ def watch_cli(duration=0.0, camera=None, camera_index=DEFAULT_CAMERA_INDEX,
                               "faces": snap.get("faces"), "face_ratio": snap.get("face_ratio")},
                              ensure_ascii=False), flush=True)
         else:
-            faces = int(snap.get("faces") or 0)
-            extra = f"，人脸 {faces}" if faces else ""
-            print(f"[眼睛] {_hms(rec['ts'])} 状态 → {snap.get('state')}（{kind}{extra}）", flush=True)
+            print(event_line(kind, snap), flush=True)
 
     w = PresenceWatcher(camera=camera, camera_index=camera_index, detector=detector,
                         interval=interval, leave_sec=leave_sec, arrive_frames=arrive_frames,

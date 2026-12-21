@@ -30,6 +30,7 @@ import glob
 import importlib.util
 import json
 import os
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SR = 16000
@@ -38,6 +39,12 @@ CHUNK = 1280  # 80ms
 DEFAULT_REALTIME_MODEL = "qwen-audio-3.0-realtime-plus"
 DEFAULT_STT_MODEL = "fun-asr"
 REALTIME_URL = "wss://token-plan.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model={model}"
+
+# 实时 WS 自愈（2026-12-21 真机验收发现）：服务端 180s 无响应会以 1007 关会话（"no response was
+# generated for 180 seconds"）→ 空闲达到阈值就主动重建会话（无感，用户以为一直连着）；
+# 连接意外断开/发送失败同样自动重连，绝不把异常抛给主循环掀翻整个座舱。
+IDLE_RECONNECT_SEC = 120.0
+RECONNECT_BACKOFF = (0.5, 1.0, 2.0, 4.0, 8.0, 10.0)
 
 # ---- 本地 SenseVoice 模型定位（与 DSH 语音共用本机已有模型文件）----
 SENSEVOICE_MIN_ONNX = ("model.int8.onnx", "model.onnx")
@@ -169,13 +176,24 @@ class DashScopeRealtimeChannel(AsrChannel):
     name = "dashscope"
     capabilities = frozenset({"streaming", "cloud", "server_vad", "streaming_partials"})
 
-    def __init__(self, key=None, realtime_model=None, stt_model=None, vad_silence_ms=700):
+    def __init__(self, key=None, realtime_model=None, stt_model=None, vad_silence_ms=700,
+                 idle_reconnect_sec=IDLE_RECONNECT_SEC, connector=None, poll_step=0.2):
         self.key = key if key is not None else os.environ.get("TOKEN_PLAN_API_KEY", "")
         self.realtime_model = (realtime_model or DEFAULT_REALTIME_MODEL).strip()
         self.stt_model = (stt_model or DEFAULT_STT_MODEL).strip()
         self.vad_silence_ms = int(vad_silence_ms)
         self.url = REALTIME_URL.format(model=self.realtime_model)
+        # 空闲保活重建阈值秒（默认 120 < 服务端 180s 超时；0=关闭空闲重建，仅断线时重连）
+        self.idle_reconnect_sec = float(
+            IDLE_RECONNECT_SEC if idle_reconnect_sec is None else idle_reconnect_sec)
+        self._connector = connector   # 测试可注入 async (url, key) -> ws（需有 send/recv/close）
+        self._poll_step = max(0.01, float(poll_step))
         self._ws = None
+        self._opened = False          # open() 成功过（区分「从未打开」与「重连中」）
+        self._closing = False
+        self._lock = None
+        self._last_active = 0.0       # 最近一次收/发/建连的 monotonic 时间（空闲计时）
+        self.reconnects = 0           # 重连成功次数（观测/测试）
 
     def describe(self):
         return f"云端实时 WS（{self.realtime_model} + {self.stt_model}）"
@@ -192,37 +210,170 @@ class DashScopeRealtimeChannel(AsrChannel):
             },
         }
 
-    async def open(self):
+    async def _connect_ws(self):
+        if self._connector is not None:
+            return await self._connector(self.url, self.key)
         import websockets
-        self._ws = await websockets.connect(
+        return await websockets.connect(
             self.url, additional_headers={"Authorization": f"Bearer {self.key}"},
             open_timeout=15, ping_interval=None, max_size=2**22)
-        await self._ws.send(json.dumps(self.session_update()))
-        return json.loads(await asyncio.wait_for(self._ws.recv(), 10))
+
+    async def _handshake(self, ws):
+        """发 session.update 并读回一条握手消息（与原 open 一致，也作为连通性确认）。"""
+        await ws.send(json.dumps(self.session_update()))
+        raw = await asyncio.wait_for(ws.recv(), 10)
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {"type": "other", "raw": str(raw)[:200]}
+
+    def _get_lock(self):
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
+    async def open(self):
+        self._closing = False
+        ws = await self._connect_ws()
+        try:
+            data = await self._handshake(ws)
+        except Exception:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+            raise
+        self._ws = ws
+        self._opened = True
+        self._last_active = time.monotonic()
+        return data
+
+    async def _reconnect(self, reason, bad_ws=None):
+        """重建实时会话（幂等；失败按 RECONNECT_BACKOFF 退避无限重试，直到成功或 close()）。
+        其他协程已先重建好（self._ws 不是坏连接）→ 直接复用，不重复建连。"""
+        if self._closing:
+            return False
+        async with self._get_lock():
+            if self._closing:
+                return False
+            if self._ws is not None and self._ws is not bad_ws:
+                return True
+            old, self._ws = self._ws, None
+            if old is not None:
+                try:
+                    await old.close()
+                except Exception:
+                    pass
+            self._opened = True
+            attempt = 0
+            while not self._closing:
+                attempt += 1
+                try:
+                    ws = await self._connect_ws()
+                    await self._handshake(ws)
+                    self._ws = ws
+                    self._last_active = time.monotonic()
+                    self.reconnects += 1
+                    print(f"[ASR] 实时连接已重建（{reason}；第 {attempt} 次尝试）", flush=True)
+                    return True
+                except Exception as e:
+                    delay = RECONNECT_BACKOFF[min(attempt - 1, len(RECONNECT_BACKOFF) - 1)]
+                    print(f"[ASR] 实时连接重建失败（{type(e).__name__}: {str(e)[:120]}）"
+                          f"→ {delay:.1f}s 后重试", flush=True)
+                    try:
+                        await asyncio.sleep(delay)
+                    except asyncio.CancelledError:
+                        raise
+            return False
 
     async def send(self, pcm):
-        if self._ws is None or not pcm:
+        if not pcm or self._closing:
             return
+        if self._ws is None:
+            if not self._opened:
+                return
+            await self._reconnect("发送前通道未就绪")
+            if self._ws is None:
+                return
+        ws = self._ws
         for i in range(0, len(pcm), CHUNK):
-            await self._ws.send(json.dumps({
+            payload = json.dumps({
                 "type": "input_audio_buffer.append",
                 "audio": base64.b64encode(pcm[i:i + CHUNK]).decode(),
-            }))
+            })
+            try:
+                await ws.send(payload)
+            except Exception as e:
+                if self._closing:
+                    return
+                print(f"[ASR] 实时连接发送失败（{type(e).__name__}: {str(e)[:120]}）"
+                      f"→ 重建后重发", flush=True)
+                await self._reconnect(f"发送失败: {type(e).__name__}", bad_ws=ws)
+                ws = self._ws
+                if ws is None:
+                    return
+                try:
+                    await ws.send(payload)
+                except Exception:
+                    return
+            self._last_active = time.monotonic()
 
     async def commit(self):
-        if self._ws is not None:
-            await self._ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+        if self._ws is not None and not self._closing:
+            try:
+                await self._ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+                self._last_active = time.monotonic()
+            except Exception:
+                pass
 
     async def recv(self, timeout=None):
         if self._ws is None:
+            if not self._opened or self._closing:
+                raise ConnectionError("通道未打开")
+            await self._reconnect("读取前通道未就绪")
+        if self._ws is None or self._closing:
             raise ConnectionError("通道未打开")
-        if timeout is None:
-            raw = await self._ws.recv()
-        else:
-            raw = await asyncio.wait_for(self._ws.recv(), timeout)
-        return parse_dashscope_event(json.loads(raw))
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        while True:
+            if self._closing:
+                raise ConnectionError("通道未打开")
+            ws = self._ws
+            if ws is None:
+                raise ConnectionError("通道未打开")
+            now = time.monotonic()
+            # 空闲保活：接近服务端 180s 无响应关会话前主动重建（此刻无未读事件，重建无感）
+            if self.idle_reconnect_sec > 0 and (now - self._last_active) >= self.idle_reconnect_sec:
+                await self._reconnect("空闲保活重建", bad_ws=ws)
+                continue
+            if deadline is not None and now >= deadline:
+                raise asyncio.TimeoutError()
+            wait = self._poll_step
+            if self.idle_reconnect_sec > 0:
+                wait = min(wait, max(0.01, self.idle_reconnect_sec - (now - self._last_active)))
+            if deadline is not None:
+                wait = min(wait, max(0.0, deadline - now))
+                if wait <= 0:
+                    raise asyncio.TimeoutError()
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=wait)
+            except asyncio.TimeoutError:
+                continue  # 轮询步长到点：回去检查空闲保活，或继续等（不向上抛，除非到大 deadline）
+            except Exception as e:
+                if self._closing:
+                    raise ConnectionError("通道未打开")
+                print(f"[ASR] 实时连接断开（{type(e).__name__}: {str(e)[:160]}）"
+                      f"→ 自动重连（不中断监听）", flush=True)
+                await self._reconnect(f"连接断开: {type(e).__name__}", bad_ws=ws)
+                continue
+            self._last_active = time.monotonic()
+            try:
+                return parse_dashscope_event(json.loads(raw))
+            except Exception:
+                return {"type": "other", "raw": {"raw": str(raw)[:200]}}
 
     async def close(self):
+        self._closing = True
+        self._opened = False
         ws, self._ws = self._ws, None
         if ws is not None:
             try:

@@ -594,7 +594,15 @@ try:
     chk(ok is True and w_run is not None and w_run.is_running, "watch=on → 启动后台监测线程")
     chk("持续在场监测线程已启动" in out, "启动打印监测提示")
     chk(b._start_watch() is True, "重复 _start_watch() 幂等")
-    time.sleep(0.15)
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        time.sleep(0.15)
+    ev_out = out + buf2.getvalue()
+    chk("状态 → present（arrive，人脸 1）" in ev_out,
+        "watch 状态翻转实时打印（present/arrive，与 eyes.py watch 同格式）")
+    chk("状态 → away（leave）" in ew.event_line("leave", {"state": "away", "faces": 0,
+                                                          "since": 1000.0}),
+        "event_line：leave 格式（无人脸不写人脸数）")
     chk(w_run.checks >= 1 and b._ambient().environment_text() != ""
         and "主人在电脑前" in b._ambient().environment_text(),
         "watch 线程采样 → 环境账本转 present → 注入文本含主人在电脑前")

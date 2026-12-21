@@ -598,7 +598,7 @@ class Bridge:
             utt.append(m)
         self.loop.call_soon_threadsafe(self.q.put_nowait, (mono * 32767).astype("<i2").tobytes())
         self.pushed_sec += frames / SR
-        utt.append(mono)
+        utt.append(mono.copy())  # 必须拷贝：mic_cb 的 mono 是 sounddevice 复用缓冲的视图，不拷会被后续帧覆盖
         self.cur_utt = utt[-max(1, int(SR * 10 / max(frames, 1))):]  # 声纹旁路封顶 10s
         self.cur_utt_ready = False
 
@@ -642,8 +642,10 @@ class Bridge:
             self.loop.call_soon_threadsafe(self.q.put_nowait, pcm)
             self.pushed_sec += frames / SR
             # 声纹旁路：说话期间累积整段（封顶 10s），供 fire 前说话人判定
+            # 必须 copy：sounddevice 回调的 indata 缓冲是复用的，存视图会让所有块都指向最后一帧
+            #（真麦实测：所有块同指一帧 → 声纹判定的是静音尾帧 → 主人连续 sim=0.619 被误拦）
             if sum(len(x) for x in self.cur_utt) < SR * 10:
-                self.cur_utt.append(mono)
+                self.cur_utt.append(mono.copy())
             if rms >= VAD_THR:
                 self.last_loud = now
             elif now - self.last_loud > VAD_RELEASE:
@@ -664,7 +666,7 @@ class Bridge:
             if rms >= VAD_THR:
                 self.speaking = True
                 self.last_loud = now
-                self.cur_utt = [mono]      # 新句开始，声纹旁路重置
+                self.cur_utt = [mono.copy()]  # 新句开始，声纹旁路重置（拷贝，防复用缓冲覆盖）
                 self.cur_utt_ready = False
                 print(f"  [VAD] 检测到说话 → 开始推送（此前本地拦截 {self.skipped_sec:.1f}s）", flush=True)
                 for pre in self.preroll:
@@ -809,12 +811,14 @@ class Bridge:
         if getattr(self, "_watch", None) is not None:
             return True
         try:
+            # 状态翻转实时打印（与 eyes.py watch 同一格式），便于真机验收/演示时看到「在场↔离开」
             w = eyes_watch_mod.PresenceWatcher(
                 camera_index=int(getattr(self.args, "eyes_camera", 0) or 0),
                 interval=getattr(self.args, "watch_interval", eyes_watch_mod.DEFAULT_INTERVAL),
                 leave_sec=getattr(self.args, "watch_leave_sec", eyes_watch_mod.DEFAULT_LEAVE_SEC),
                 arrive_frames=getattr(self.args, "watch_arrive_frames",
-                                      eyes_watch_mod.DEFAULT_ARRIVE_FRAMES))
+                                      eyes_watch_mod.DEFAULT_ARRIVE_FRAMES),
+                on_event=lambda kind, snap: print(eyes_watch_mod.event_line(kind, snap), flush=True))
             self._ambient().attach_watcher(w)
             w.start()
             self._watch = w
@@ -897,11 +901,17 @@ class Bridge:
             # 只在麦克风模式且已注册时生效；停止词路径不经过这里（执行中刹车不受限，安全侧取舍）。
             # 播报中抢话（add-voice-barge-in）：音频混着 TTS 回声，声纹嵌入不可靠 → 跳过判定（与热停同类取舍）
             if src == "抢话" and self.args.vp:
+                self.cur_utt = []
+                self.cur_utt_ready = False
                 with trace.stage("voiceprint") as vsp:
                     vsp.status = "skip"
                     vsp.note = "抢话跳过（混播报回声）"
-            elif self.args.vp and not self.args.wav and self.cur_utt_ready:
+            # 判定条件按「当前句缓冲样本数 ≥0.5s」而非只认 VAD 静音释放置的 cur_utt_ready：
+            # 真麦实测 ASR completed 有时早于 VAD 静音释放（0.85s 滞后）→ 旧条件整句跳过声纹门；
+            # 同时消费后清空缓冲，避免残留音频被下一句误判
+            elif self.args.vp and not self.args.wav and sum(len(x) for x in self.cur_utt) >= int(SR * 0.5):
                 audio = np.concatenate(self.cur_utt).reshape(-1)
+                self.cur_utt = []
                 self.cur_utt_ready = False
                 with trace.stage("voiceprint") as vsp:
                     try:
@@ -1478,6 +1488,14 @@ class Bridge:
                         instant_t = None  # 静默路径接管，撤销即时刹车候选
                         spawn_fire(current, "静默")
                     continue
+                except Exception as e:
+                    # ASR 事件流兜底（2026-12-21 真机验收发现：云端 180s 空闲关会话曾掀翻整桥）：
+                    # 通道层（DashScopeRealtimeChannel）会空闲重建/断线重连；这里保证任何单次事件流异常
+                    # 都不会终止监听循环（KWS 采集/眼睛监测线程照常工作），0.5s 后继续取事件。
+                    print(f"\n  [ASR] 事件流异常（{type(e).__name__}: {str(e)[:160]}）→ 0.5s 后继续监听",
+                          flush=True)
+                    await asyncio.sleep(0.5)
+                    continue
                 last_event_t = time.time()
                 # 收尾退出放主循环体：服务端可能持续发非转写事件，TimeoutError 永不来，
                 # 只靠超时分支 break 会挂死（离线 runner 150s 超时实证）
@@ -1615,7 +1633,8 @@ def build_asr_channel(args):
     return create_asr_channel(
         "dashscope", key=KEY,
         realtime_model=getattr(args, "realtime_model", None),
-        stt_model=getattr(args, "stt_model", None))
+        stt_model=getattr(args, "stt_model", None),
+        idle_reconnect_sec=getattr(args, "asr_idle_reconnect", None))
 
 
 def load_bridge_config(path=None):
@@ -1725,6 +1744,14 @@ def apply_settings(args, cfg):
     args.realtime_model = str(rm or cfg.get("realtime_model") or DEFAULT_REALTIME_MODEL).strip()
     st = getattr(args, "stt_model", None)
     args.stt_model = str(st or cfg.get("stt_model") or DEFAULT_STT_MODEL).strip()
+    # 实时 WS 空闲保活重建阈值秒（None=通道默认 120；0=关闭空闲重建，仅断线时自动重连）
+    ar = getattr(args, "asr_idle_reconnect", None)
+    if ar is None and "asr_idle_reconnect_sec" in cfg:
+        ar = cfg.get("asr_idle_reconnect_sec")
+    try:
+        args.asr_idle_reconnect = None if ar is None else max(0.0, float(ar))
+    except (TypeError, ValueError):
+        args.asr_idle_reconnect = None
     # 规划模型（新 AI 接入）：model / 兼容网关 base_url / key 环境变量名；层2 语义判定跟随
     pm = getattr(args, "planner_model", None)
     PLANNER_MODEL = str(pm or cfg.get("planner_model") or DEFAULT_PLANNER_MODEL).strip()
@@ -1881,6 +1908,9 @@ def main():
     ap.add_argument("--realtime-model", default=None,
                     help="云端实时模型名(默认 bridge.toml 或 qwen-audio-3.0-realtime-plus)")
     ap.add_argument("--stt-model", default=None, help="云端转写模型名(默认 bridge.toml 或 fun-asr)")
+    ap.add_argument("--asr-idle-reconnect", type=float, default=None,
+                    help="实时 WS 空闲保活重建阈值秒(默认 bridge.toml 或 120)：服务端 180s 无响应会关会话，"
+                         "空闲到此阈值主动重建；0=仅断线时自动重连")
     ap.add_argument("--planner-model", default=None,
                     help="规划模型名(默认 bridge.toml 或 qwen3.8-flash；接入新 AI 只改配置)")
     ap.add_argument("--planner-base-url", default=None,
