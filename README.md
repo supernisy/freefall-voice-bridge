@@ -206,6 +206,25 @@ TTS 播报虽然把耳朵静音防回声，但**半开着一条缝**：播报进
 - 只对可打断播音器（`audible` 且有 `stop`，即 tts）生效；`_announce` 收尾以当轮 trace 的打断类型为准（下一轮播报不会被上一轮收尾覆盖静音窗/备注）
 - `test_voice_barge_in.py` 54/54（回声剥离 / 抢话判定 / 尾巴期 / 开关 / 配置横幅 / `Bridge.run()` 假通道端到端：completed 路径 + delta 静默兜底 + 纯回声不误触）
 
+### 座舱 ↔ 个人记忆显式搬运（v0.17.0，`mem_carry.py`）
+
+两库分开维护、不互通（见下「座舱管家记忆」）；需要搬动时**人工触发**，默认只出计划不写盘：
+
+```bash
+python mem_carry.py status                       # 两库概览 + 差异 + 可搬数量（只读）
+python mem_carry.py personal-to-cabin            # 个人库 → 座舱库：只看计划（dry-run）
+python mem_carry.py personal-to-cabin --apply    # 落盘：新增进背景底库 + 备份 + rebuild
+python mem_carry.py personal-to-cabin --update --since 2026-12-01 --apply   # 刷新旧背景副本（只搬 12-01 之后更新的）
+python mem_carry.py cabin-to-personal --apply    # 座舱库 → 个人库：只搬管家层（voice-bridge / user-direct）
+```
+
+- **两条方向**：个人→座舱（补新；`--update` 才刷新已存在的背景副本；**座舱管家层同名永不覆盖**）；座舱→个人（**只搬管家层**，背景副本 `import:*` 不反向搬；同名冲突**个人库优先**，`--force` 才覆盖）
+- **隔离安全**：默认 dry-run 一条不写；`--apply` 写前全量备份目标 store 到 `<data-dir>/carry-backup/<时间戳>/`（备份失败一条不写），写后 `mem.py rebuild` 重建索引；幂等，重复跑只补缺
+- **内容比对**：忽略 `author`/`provenance` 两行比全文——原样复制时作者被规整（p2c → `import:personal-copy`；c2p → `import:cabin` + `provenance: …|cabin-carry:<原 author>`）仍判「相同」
+- **筛选**：`--since YYYY-MM-DD` / `--type episodic|semantic|procedural` / `--keyword 词`（只作用于新增/更新/冲突候选）
+- **面向将来自动同步**：`--json` 输出（`status` 概览 / 计划 `{direction, counts, items, applied}`），计划与执行分离、幂等、非交互——将来接定期/实时同步在外面加调度即可，本期不做
+- `test_memory_carry.py` 82/82（计划/筛选/冲突/落盘幂等/备份失败不写/rebuild 参数/CLI；全用临时目录不碰真实库）
+
 ### 语音会话工作记忆（v0.10.0，指代上下文）
 
 车机记忆的灵魂：说完「打开计算器窗口」，再说「把它再放大一点」「换一个」「刚才那个」「关掉它」，现在 planner 能接得住了：
@@ -315,6 +334,8 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 - [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
 - [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`
+- [x] 播报抢话（v0.16.0，add-voice-barge-in）：播报中说出非停词新指令 → 剥播报回声 → 掐播报并转执行（`echo_residual` + `--barge-in on|off`）；尾巴期接续 / delta 静默兜底 / 抢话轮次声纹跳过
+- [x] 座舱↔个人记忆显式搬运（v0.17.0，add-memory-carry）：`mem_carry.py`（`status` / `personal-to-cabin` / `cabin-to-personal`），默认 dry-run、`--apply` 前备份后 rebuild、`--since/--type/--keyword` 筛选、冲突保守不覆盖、`--json` 为将来定时/实时同步留口
 
 ## License
 

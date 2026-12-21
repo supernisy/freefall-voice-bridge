@@ -1,5 +1,9 @@
 """座舱库种子复制（cabin-seed）：把个人库存量记忆复制一份进座舱库作为 L4 背景底库。
 
+已由 mem_carry.py 的 `personal-to-cabin` 覆盖（功能超集：补新 + --update 刷新副本 +
+--since/--type/--keyword 筛选 + 冲突保护 + 备份/rebuild + --json，默认 dry-run）；
+本脚本保留兼容、仍可用，新用法见 `python mem_carry.py --help`。
+
 背景（2026-12-20 用户拍板）：本机记忆就在本机；座舱库与个人库分开维护、不互通。
 迁移方式：**不蒸馏，原样复制**（信息无损；文件即真相源，以后想蒸馏随时可做）。
 
