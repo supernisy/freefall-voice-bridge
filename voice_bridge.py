@@ -826,22 +826,23 @@ class Bridge:
                 except Exception as e:
                     ok, sim, why = True, 0.0, f"判定异常放行({type(e).__name__})"
                 self.vp_stat["checked"] += 1
+                un = self._vp_unit()
                 if not ok:
                     self.vp_stat["blocked"] += 1
                     with tr.stage("voiceprint") as vsp:
                         vsp.status = "blocked"
-                        vsp.note = f"非主人 sim={sim:.2f}"
+                        vsp.note = f"非主人 {un}={sim:.2f}"
                     with tr.stage("gate") as gsp:
                         gsp.status = "drop"
                         gsp.note = "执行中·声纹拦截"
                     tr.set_outcome("声纹拦截")
-                    print(f"  [声纹] 非主人声音(sim={sim:.3f}, {why}) → 丢弃（执行中听到）", flush=True)
+                    print(f"  [声纹] 非主人声音({un}={sim:.3f}, {why}) → 丢弃（执行中听到）", flush=True)
                     return
                 if why.startswith(VP_GRAY_PREFIX):  # 灰区放行：计数 + 标注（偏主人取舍）
                     self.vp_stat["gray"] += 1
                     with tr.stage("voiceprint") as vsp:
-                        vsp.note = f"灰区放行 sim={sim:.2f}"
-                    print(f"  [声纹] 灰区放行(sim={sim:.3f}, {why})", flush=True)
+                        vsp.note = f"灰区放行 {un}={sim:.2f}"
+                    print(f"  [声纹] 灰区放行({un}={sim:.3f}, {why})", flush=True)
             steer = mbx_mod.is_steer(bare)
             qtext = mbx_mod.steer_instruction(bare) if steer else text
             # 光杆否定（「不对」「不是」「重来」）：只中止当前任务并清空队列，不把否定词当新指令执行
@@ -1124,6 +1125,7 @@ class Bridge:
                 audio = np.concatenate(self.cur_utt).reshape(-1)
                 self.cur_utt = []
                 self.cur_utt_ready = False
+                unit = self._vp_unit()
                 with trace.stage("voiceprint") as vsp:
                     try:
                         ok, sim, why = await asyncio.wait_for(
@@ -1134,25 +1136,25 @@ class Bridge:
                     gray = why.startswith(VP_GRAY_PREFIX)
                     if not ok:
                         vsp.status = "blocked"
-                        vsp.note = f"非主人 sim={sim:.2f}"
+                        vsp.note = f"非主人 {unit}={sim:.2f}"
                     elif gray:
                         self.vp_stat["gray"] += 1
-                        vsp.note = f"灰区放行 sim={sim:.2f}"
+                        vsp.note = f"灰区放行 {unit}={sim:.2f}"
                     elif sim > 0:
-                        vsp.note = f"主人 sim={sim:.2f}"
+                        vsp.note = f"主人 {unit}={sim:.2f}"
                     else:
                         vsp.status = "skip"
                         vsp.note = _short_reason(why)
                 if not ok:
                     identity = "guest"
                     self.vp_stat["blocked"] += 1
-                    print(f"  [声纹] 非主人声音(sim={sim:.3f}, {why}) → 丢弃", flush=True)
+                    print(f"  [声纹] 非主人声音({unit}={sim:.3f}, {why}) → 丢弃", flush=True)
                     trace.set_outcome("声纹拦截")
                     return
                 if gray:
-                    print(f"  [声纹] 灰区放行(sim={sim:.3f}, {why})", flush=True)
+                    print(f"  [声纹] 灰区放行({unit}={sim:.3f}, {why})", flush=True)
                 elif sim > 0:
-                    print(f"  [声纹] 主人(sim={sim:.3f}, {why})", flush=True)
+                    print(f"  [声纹] 主人({unit}={sim:.3f}, {why})", flush=True)
             if prep.is_set():  # 声纹判定期间听到「停」→ 不进执行，直接收口
                 trace.set_outcome("已取消（待执行）")
                 print("  [提示] 已取消待执行任务（尚未开始执行）", flush=True)
@@ -1536,6 +1538,11 @@ class Bridge:
                     await self.on_sentence(line.strip(), "文字")
             await self._flush_distill("会话结束")
 
+    def _vp_unit(self):
+        """声纹分数单位：v3 AS-Norm 档为 z，余弦档为 sim（只影响日志/trace 标注）。"""
+        p = getattr(self, "vp_prof", None)
+        return "z" if isinstance(p, dict) and p.get("as_mu") is not None else "sim"
+
     async def run(self):
         self.loop = asyncio.get_running_loop()
         text_mode = getattr(self.args, "text", None) is not None
@@ -1545,7 +1552,10 @@ class Bridge:
             if self.vp_prof is None:
                 print("[声纹] 未注册（python vp_gate.py enroll-multi 注册后自动生效；旧 enroll 仍可用）", flush=True)
             else:
-                if self.args.vp_thr:
+                if self.args.vp_thr and self.vp_prof.get("as_mu") is not None:
+                    print("[声纹] --vp-thr 只适用于余弦旧档，AS-Norm 归一化档忽略该参数（阈值由 cohort 校准）",
+                          flush=True)
+                elif self.args.vp_thr:
                     self.vp_prof["threshold"] = self.args.vp_thr
                     self.vp_prof["gray_hi"] = self.args.vp_thr  # 阈值覆盖 = 无灰区（旧语义）
                 print(f"[声纹] 门已开 {vp_describe(self.vp_prof)} "

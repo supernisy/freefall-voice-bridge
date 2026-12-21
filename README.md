@@ -465,7 +465,7 @@ planner 一旦用 `inspect X Y W H` 放大某块区域，下一轮起截图只�
 
 实现为 `roi_hook/`（`sitecustomize.py` 运行时注入 freefall 子进程，**不改上游源码**）；`--roi off` 或 `bridge.toml roi = "off"` 关闭（关闭时 `[ROI] mode=off` 仍打印用量基线）；`python probe_roi_tokens.py` 可复测图像 token。
 
-### 声纹门（只听主人的；v0.23.0 多条件重注册 + 灰区 + 开关）
+### 声纹门（只听主人的；v0.23.0 多条件重注册 + 灰区 + 开关；v0.24.0 AS-Norm 归一化）
 
 本地说话人识别（resemblyzer d-vector，纯 CPU）：非主人的指令在执行前被丢弃。**默认关**（仓库 `bridge.toml` 里 `voiceprint = "off"`，调试期先不开，不加载档案不预热模型）；要用时启动加 `--vp` 或把配置改 `"on"`。
 
@@ -474,13 +474,22 @@ planner 一旦用 `inspect X Y W H` 放大某块区域，下一轮起截图只�
 ```bash
 python vp_gate.py enroll-multi                 # soft/normal/loud 各 3 句 → 4 模板（3 条件均值 + 全局均值）
 python vp_gate.py enroll-multi --non-owner 3   # 可选：再录 3 段旁人/电视/旁白样本 → 个体校准阈值
+python vp_gate.py recalibrate --wavs voiceprint_enroll/multi  # v0.24.0：用已存 wav + 多来源 TTS 旁白重算 AS-Norm（免重录）
 python vp_gate.py check                        # 查看模板数/条件/三区间阈值/校准信息
-python vp_gate.py test x.wav                   # 测一段音频（16k mono wav）的相似度
+python vp_gate.py test x.wav                   # 测一段音频（16k mono wav）的分数
 ```
 
 语料提示：`soft` 贴近麦克风轻声说、`normal` 平时距离音量、`loud` 稍远（约 1 米）抬高音量；每句 1.5~4s 任意话（「今天天气不错」「打开记事本」），说完停 0.9s 自动进下一句；太短/没声/处理失败会提示重来；`--save-wavs DIR` 可把每句另存 wav 复核（默认不落盘）；重录前旧档自动备份为 `voiceprint.bak.npz`，新档原子写入。
 
-**三态判定（`sim = max(各模板余弦)`）**：
+**AS-Norm 归一化评分（v0.24.0，`add-voiceprint-asnorm`）**：压力测试发现纯余弦挡不住中文男声 TTS（Yunyang 0.759 / Yunjian 0.726 越过主人 LOO 0.752 会被判「主人」）。当非主人 cohort ≥10 段（`recalibrate` 自动用 **13 种 edge 中文声线 × 2 句 + SAPI 慧慧 × 3 句**，失败声线自动跳过）时，改用模板侧 AS-Norm：
+
+- `z = max_k (cos_k − μ_k)/σ_k`（μ/σ = cohort 对第 k 个模板的余弦均值/标准差；主人 LOO 每折重建模板重算 μ/σ，非主人留一剔除自身防乐观）
+- 三态语义不变，阈值在 z 域：`拦截 < threshold | 灰区放行 | 主人 ≥ gray_hi`；默认 `3.2~3.6`（灰区 0.4），校准用 安全余量 0.15 / 可分门槛 0.35 / 夹紧 `[2,8]` / 灰区上界 ≤10
+- 档案 v3（`as_mu/as_sd` 可选落盘）；旧 v1/v2 档无该字段 → 完全走余弦旧路径零变化；`enroll-multi --non-owner ≥10` 也自动切 AS-Norm 落 v3
+- 日志/trace 标 `z=`（余弦档仍 `sim=`）；`--vp-thr` 在 z 档忽略并提示（z 阈值由 cohort 校准）
+- 真机实测（29 段 TTS 旁白 cohort）：主人 LOO z `3.607~9.180`、旁白 LOO z `-1.478~2.884`（最高 Yunyang）、阈值 `z=3.177~3.406` → **29 段旁白 29 拦截 / 0 灰区 / 0 误判主人**，主人 wav 复核均「主人」；`test_voiceprint_multi.py` 147/147
+
+**三态判定（`sim = max(各模板余弦)`；v3 档 `sim` 换成 z 分）**：
 
 | 分数 | 结果 |
 |---|---|
@@ -494,9 +503,9 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 `base = other_max + 0.03`（小样本安全余量），`threshold = base + 0.25*(self_min-base)` 夹在 `0.55~0.92`，`gray_hi = base + 0.65*(self_min-base)`（≥ threshold+0.02，≤0.95）；gap < 0.10 或夹紧后阈值越过主人分数则回退默认并告警，不崩。
 默认值来自单模板经验，多模板 `max` 会略抬分：真机验收要求 **TTS/电视旁白对 4 模板 max 必须 < threshold**，不达标就加录 `--non-owner 3` 校准或收紧默认值。
 
-**开关**：`bridge.toml voiceprint = "on"` 或 `--vp` 开启（CLI 显式 > toml > 默认 on）；`--no-vp` / `"off"` 关闭；`--vp-thr X` 临时把 `threshold` 与 `gray_hi` 同时设为 X（即无灰区，兼容旧语义）。注册后 `VOICE-LIVE.bat` 仍按配置（仓库默认关）；未注册/音频短于 0.8s/模型异常时自动放行，不会把主人锁在外面。旧 `python vp_gate.py enroll`（5 句单模板）与 v1 旧档继续兼容。
+**开关**：`bridge.toml voiceprint = "on"` 或 `--vp` 开启（CLI 显式 > toml > 默认 on）；`--no-vp` / `"off"` 关闭；`--vp-thr X` 临时把 `threshold` 与 `gray_hi` 同时设为 X（即无灰区，兼容旧语义；**仅余弦档生效**，v3 z 档忽略并提示）。注册后 `VOICE-LIVE.bat` 仍按配置（仓库默认关）；未注册/音频短于 0.8s/模型异常时自动放行，不会把主人锁在外面。旧 `python vp_gate.py enroll`（5 句单模板）与 v1/v2 旧档继续兼容。
 
-**不在本期**：分数归一化（Z/T/S-norm、AS-Norm，需大 cohort）、换更强嵌入器（ECAPA-TDNN/CAM++）、防重放/合成语音检测、灰区二次验证。
+**不在本期**：其它分数归一化（Z/T/S-norm）、换更强嵌入器（ECAPA-TDNN/CAM++）、防重放/合成语音检测、灰区二次验证；AS-Norm 的 cohort 为干净 TTS 合成声，现场扬声器+混响下的 z 分布仍建议 `--vp` 实测观察后再长期开启。
 
 ## 需求管理
 
@@ -531,6 +540,7 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 流式播报（v0.21.0，add-streaming-tts）：`stream_tts.py` 分句器（借 LiveKit `_basic_sent.py` 规则：缩写/域名/小数点保护、短句合并、超长弱标点切块、括号保护）+ `TtsAnnouncer` 后台逐句合成预取、主线程边收边播、热停立刻掐断、句级缓存、`--tts-stream on|off`；`command_mailbox` 改口判定换 voice-ctl 规则
 - [x] 短指令快路径（v0.22.0，add-fast-command-path）：`fast_cmd.py`（借 Home Assistant HassIL 句子模板整句识别：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类本地动作；护栏拦多步/指代/过长；`fast_commands.toml` 自定义应用）+ `voice_bridge` hand 段分流（命中毫秒级直办不调 planner/不起 freefall 子进程；失败/未命中回退执行器；`--fast-cmd on|off` 默认 on）
 - [x] 声纹多条件重注册 + 灰区 + 开关（v0.23.0，add-voiceprint-re-enroll）：`vp_gate.py` 档案 v2（soft/normal/loud 条件模板 + global 均值模板取最大余弦；v1 兼容；原子写）、`calibrate` LOO 同口径 + `_thresholds`（安全余量 0.03/可分门槛 0.10/夹紧 0.55~0.92/越界回退）、三态「硬拦 | 灰区放行并标注计数 | 主人」、`enroll-multi` 3 条件×3 句 + `--non-owner` 校准 + 自适应底噪录制 + 备份 + `--save-wavs`；开关 `bridge.toml voiceprint="off"` 调试期默认关（`--vp` 显式开 > toml > 默认 on）+ 灰区统计 `vp_stat.gray`
+- [x] 声纹 AS-Norm 归一化 + 多来源旁白重校准（v0.24.0，add-voiceprint-asnorm）：`_cohort_stats/_score_z/_thresholds_z/_calibrate_asnorm`（z=max(cos−μ)/σ；主人 LOO 同口径、非主人留一去自身；z 域三态默认 3.2~3.6）、v3 档案 `as_mu/as_sd` 可选落盘（旧 v1/v2 零变化）、`check/describe/check 子命令` z 档展示、`build_tts_cohort`（13 edge 中文声线×2 句 + SAPI 慧慧×3 句）、`recalibrate --wavs`（已存 wav 免重录重算、保留注册时间、备份旧档）、`voice_bridge` z 标注 + `--vp-thr` z 档忽略提示；真机 29 段旁白 29 拦截 0 误判（阈值 z=3.177~3.406），`test_voiceprint_multi` 147/147 + 全量回归过
 - [ ] 记忆自动同步（2026-12-21 正式立项 `add-memory-auto-sync`，活跃提案 0/14 待排期）：`mem_sync.py` 定期调度层（默认 off 只报告 / add-only 仅自动新增；锁 + 审计 + 计划任务；实时 Phase C 另开）
 
 ## License

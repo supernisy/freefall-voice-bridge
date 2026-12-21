@@ -575,6 +575,170 @@ chk(vb._vp_stats_line({"checked": 3, "blocked": 1, "gray": 0}) == "[声纹统计
 chk(vb._vp_stats_line({"checked": 3, "blocked": 1, "gray": 2}) == "[声纹统计] 判定 3 次 → 拦截 1 次 | 灰区放行 2 次",
     "统计行 gray>0 追加灰区放行次数")
 
+# ================= 10. AS-Norm 归一化（add-voiceprint-asnorm, v0.24.0） =================
+# 10.1 _thresholds_z
+tz = vp_gate._thresholds_z(5.0, None)
+chk(tz[:3] == (3.2, 3.6, False) and "默认" in tz[3], f"z 阈值：无非主人 → 默认 3.2/3.6 → {tz[:3]}")
+tz = vp_gate._thresholds_z(3.6, 3.3)
+chk(tz[:3] == (3.2, 3.6, False) and "不可分" in tz[3], f"z 阈值：gap=0.3<0.35 不可分回退默认 → {tz[3]}")
+tz = vp_gate._thresholds_z(6.0, 2.0)
+base_z, span_z = 2.0 + vp_gate.Z_IMPOSTOR_MARGIN, 6.0 - (2.0 + vp_gate.Z_IMPOSTOR_MARGIN)
+chk(tz[2] is True and tz[0] == round(base_z + 0.25 * span_z, 3) and tz[1] >= tz[0] + vp_gate.Z_HI_MIN_BAND - 1e-9
+    and "AS-Norm" in tz[3], f"z 阈值可分校准 → {tz[:3]} {tz[3]}")
+tz = vp_gate._thresholds_z(4.0, 0.5)
+chk(tz[2] is True and tz[0] == 2.0 and 2.7 <= tz[1] <= 2.9, f"z 阈值下界夹紧 thr=2.0 → {tz[:3]}")
+tz = vp_gate._thresholds_z(8.5, 7.9)
+chk(tz[2] is True and tz[0] == 8.0 and tz[1] > tz[0], f"z 阈值上界夹紧 thr=8.0 → {tz[:3]}")
+tz = vp_gate._thresholds_z(9.0, 8.5)
+chk(tz[2] is True and tz[0] == 8.0 and tz[1] > tz[0], f"z 阈值大 gap 上夹紧仍有效 → {tz[:3]}")
+
+# 10.2 check z 档（裸 dict 注入 as_mu/as_sd；模板 e0..e3；sd=0.25 → z=4*cos）
+vp_gate.embed = fake_embed
+tpl_z = np.stack([e0, e1, e2, e3]).astype(np.float32)
+prof_z = {"emb": e0, "templates": tpl_z, "conditions": ["soft", "normal", "loud", "global"],
+          "threshold": 3.0, "gray_hi": 4.0,
+          "as_mu": np.zeros(4, dtype=np.float32), "as_sd": np.array([0.25] * 4, dtype=np.float32), "meta": {}}
+FAKE["vec"] = e0
+ok, z1, why = vp_gate.check(np.zeros(vp_gate.SR, dtype=np.float32), profile=prof_z)
+chk(ok is True and abs(z1 - 4.0) < 1e-5 and why == "主人", f"z 档 e0：z=4.0==gray_hi → 主人(含端点) → {z1:.2f} {why}")
+FAKE["vec"] = mix({0: 0.9, 1: float(np.sqrt(1 - 0.81))})
+ok, z2, why = vp_gate.check(np.zeros(vp_gate.SR, dtype=np.float32), profile=prof_z)
+chk(ok is True and abs(z2 - 3.6) < 1e-3 and why == "灰区放行(3.00~4.00)", f"z 档 z=3.6 → 灰区放行 → {z2:.3f} {why}")
+FAKE["vec"] = mix({0: 0.5, 1: 0.5})
+ok, z3, why = vp_gate.check(np.zeros(vp_gate.SR, dtype=np.float32), profile=prof_z)
+chk(ok is False and abs(z3 - 2.8284) < 1e-3 and why == "低于阈值3.00", f"z 档 z=2.83 → 拦截 → {z3:.3f} {why}")
+# as_sd 含 0 → 防御性替换 1e-6（不产生 inf/nan 炸判定）
+prof_zs = dict(prof_z, as_sd=np.array([0.0, 0.25, 0.25, 0.25], dtype=np.float32))
+FAKE["vec"] = e1
+ok, z4, why = vp_gate.check(np.zeros(vp_gate.SR, dtype=np.float32), profile=prof_zs)
+chk(ok is True and why == "主人" and np.isfinite(z4), f"z 档 sd=0 防御 → {z4} {why}")
+
+# 10.3 v3 档保存/读取/展示
+set_vp("v3save")
+vp_gate.save_profile(e0, 3.1, templates=tpl_z, gray_hi=3.5, conditions=["soft", "normal", "loud", "global"],
+                     meta={"version": 3, "score_mode": "asnorm", "n_cohort": 29, "calibrated": True,
+                           "self_min": 3.6, "other_max": 2.8, "gap": 0.8},
+                     as_mu=np.zeros(4, dtype=np.float32), as_sd=np.array([0.25] * 4, dtype=np.float32))
+with np.load(vp_gate.VP_FILE, allow_pickle=True) as d:
+    chk("as_mu" in d.files and "as_sd" in d.files and d["as_mu"].shape == (4,), "v3 档落盘 as_mu/as_sd（4 模板）")
+p3 = vp_gate.load_profile()
+chk(p3["threshold"] == 3.1 and p3["gray_hi"] == 3.5 and p3["as_mu"].shape == (4,)
+    and np.allclose(p3["as_sd"], 0.25), "v3 档读回：阈值(z)/as_mu/as_sd 完整")
+chk("阈值(z)=3.10~3.50" in vp_gate.describe_profile(p3) and "AS-Norm" in vp_gate.describe_profile(p3),
+    f"describe v3 → {vp_gate.describe_profile(p3)}")
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    rcz = vp_gate.cmd_check()
+outz = buf.getvalue()
+chk(rcz == 0 and "拦截<3.100 | 灰区放行 3.100~3.500 | 主人≥3.500" in outz and "[z 归一化分数]" in outz
+    and "评分: AS-Norm 归一化" in outz and "旁白 cohort 29 段" in outz, f"cmd_check v3 展示 z 阈值/评分模式 → {outz.strip().splitlines()[1:4]}")
+try:
+    vp_gate.save_profile(e0, 3.1, templates=tpl_z, as_mu=np.zeros(3, dtype=np.float32), as_sd=np.ones(4, dtype=np.float32))
+    chk(False, "as_mu 长度不符应 ValueError")
+except ValueError as ex:
+    chk("长度" in str(ex), f"as_mu 长度不符抛 ValueError: {ex}")
+# 旧档（无 as_mu）不受影响：check 仍走余弦
+chk(vp_gate.load_profile() is not None, "v3 保存后档案仍可读")
+
+# 10.4 calibrate 自动切 AS-Norm（cohort≥10）与不可分回退
+byz = {"soft": [e0, mix({0: 0.97, 10: 0.24})],
+       "normal": [e1, mix({1: 0.97, 11: 0.24})],
+       "loud": [e2, mix({2: 0.97, 12: 0.24})]}
+cohort_z = [mix({20 + k: 1.0, 0: 0.3 + 0.01 * k}) for k in range(12)]
+cal_z = vp_gate.calibrate(byz, cohort_z)
+chk(cal_z.get("score_mode") == "asnorm" and cal_z["as_mu"].shape == (4,) and cal_z["as_sd"].shape == (4,)
+    and cal_z.get("n_cohort") == 12, "calibrate cohort=12 → 自动 AS-Norm（as_mu/as_sd/n_cohort）")
+exp_z = vp_gate._thresholds_z(cal_z["self_min"], cal_z["other_max"])
+chk((cal_z["threshold"], cal_z["gray_hi"], cal_z["calibrated"]) == exp_z[:3] and cal_z["calibrated"] is True
+    and cal_z["threshold"] > cal_z["other_max"] and "AS-Norm" in cal_z["note"],
+    f"calibrate AS-Norm 阈值 = _thresholds_z → {cal_z['threshold']}~{cal_z['gray_hi']} self_min={cal_z['self_min']} other_max={cal_z['other_max']}")
+chk(len(cal_z["other_scores"]) == 12 and len(cal_z["self_scores"]) == 6
+    and set(cal_z["self_by_condition"]) == {"soft", "normal", "loud"}, "AS-Norm 返回全部 LOO/旁白分数")
+chk(vp_gate.calibrate(byz, cohort_z[:3]).get("score_mode") is None, "cohort=3 < 10 → 仍走余弦旧路径")
+hard = list(cohort_z[:-1]) + [e0]  # 一段与主人 soft 同向 → 不可分
+c_hard = vp_gate.calibrate(byz, hard)
+chk(c_hard.get("score_mode") == "asnorm" and c_hard["calibrated"] is False
+    and (c_hard["threshold"], c_hard["gray_hi"]) == (3.2, 3.6) and "不可分" in c_hard["note"],
+    f"AS-Norm 不可分 → 回退默认 z=3.2/3.6 不抛错: {c_hard['note']}")
+
+# 10.5 build_tts_cohort 无 TTS 可用时优雅空列表
+import tts_providers as _tpm
+_orig_resolve = _tpm.resolve
+_tpm.resolve = lambda name="auto": []
+try:
+    chk(vp_gate.build_tts_cohort(embed_fn=fake_embed) == [], "build_tts_cohort 无可用 TTS → 空列表不抛错")
+finally:
+    _tpm.resolve = _orig_resolve
+
+# 10.6 recalibrate_from_wavs：读 wav + 注入 cohort → 存 v3（保留原注册时间/备份旧档）
+set_vp("recal")
+vp_gate.save_profile(e3, 0.5, enrolled_at="2026-12-01 10:00")
+wdir = os.path.join(TMP, "recal", "wavs")
+os.makedirs(wdir, exist_ok=True)
+
+
+def wavmark(path, marker):
+    a = np.full(vp_gate.SR, 0.02, dtype=np.float32)
+    a[0] = marker
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(vp_gate.SR)
+        w.writeframes((a * 32767).astype(np.int16).tobytes())
+
+
+MARK_EMB = {0.1: e0, 0.2: mix({0: 0.97, 10: 0.24}), 0.3: e1, 0.4: mix({1: 0.97, 11: 0.24}),
+            0.5: e2, 0.6: mix({2: 0.97, 12: 0.24})}
+for c, b0 in (("soft", 0.1), ("normal", 0.3), ("loud", 0.5)):
+    for i in (0, 1):
+        wavmark(os.path.join(wdir, f"{c}-{i + 1}.wav"), round(b0 + 0.1 * i, 1))
+FAKE["mark"] = MARK_EMB
+
+
+def fake_embed_mark2(a, sr=16000):
+    return FAKE["mark"][round(float(a[0]), 1)].copy()
+
+
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    res_r = vp_gate.recalibrate_from_wavs(wdir, per_condition=2, cohort_embs=cohort_z, embed_fn=fake_embed_mark2)
+outr = buf.getvalue()
+pr = vp_gate.load_profile()
+chk("AS-Norm 重校准结果" in outr and outr.rstrip().endswith("RECALIBRATE_OK"), "recalibrate 输出含结果段与末行 RECALIBRATE_OK")
+chk(pr["as_mu"].shape == (4,) and pr["threshold"] == res_r["threshold"] and pr["gray_hi"] == res_r["gray_hi"],
+    "recalibrate 保存 v3 档（阈值与返回一致）")
+chk(pr["meta"].get("version") == 3 and pr["meta"].get("score_mode") == "asnorm"
+    and pr["meta"].get("n_cohort") == 12 and pr["meta"].get("n_non_owner") == 12,
+    f"recalibrate meta → {pr['meta'].get('version')} {pr['meta'].get('score_mode')} n_cohort={pr['meta'].get('n_cohort')}")
+chk(pr["enrolled_at"] == "2026-12-01 10:00" and "保留原注册时间" in outr, f"recalibrate 保留原注册时间 → {pr['enrolled_at']}")
+with np.load(vp_gate.BACKUP_FILE, allow_pickle=True) as bd:
+    chk(float(bd["threshold"]) == 0.5, "recalibrate 前备份旧档（threshold=0.5）")
+for argsbad, kw, msg in (
+        ((wdir,), dict(per_condition=3, cohort_embs=cohort_z, embed_fn=fake_embed_mark2, backup=False), "找不到"),
+        ((wdir,), dict(per_condition=2, cohort_embs=cohort_z[:5], embed_fn=fake_embed_mark2, backup=False), "cohort 不足"),
+        ((wdir,), dict(per_condition=2, include_tts=False, embed_fn=fake_embed_mark2, backup=False), "cohort 不足")):
+    try:
+        vp_gate.recalibrate_from_wavs(*argsbad, **kw)
+        chk(False, f"recalibrate 应 ValueError({msg})")
+    except ValueError as ex:
+        chk(msg in str(ex), f"recalibrate 坏输入 ValueError({msg}) → {str(ex)[:60]}")
+
+# 10.7 Bridge z 标注：v3 档日志/trace 用 z= 而非 sim=
+b = mkbridge()
+b.execute = lambda text: 0
+b.vp_prof = {"emb": np.zeros(256), "threshold": 3.177, "gray_hi": 3.406,
+             "as_mu": np.zeros(4, dtype=np.float32), "as_sd": np.ones(4, dtype=np.float32)}
+b.cur_utt = [np.full(vb.SR, 0.01, dtype=np.float32)]
+b.cur_utt_ready = True
+vb.vp_check = lambda audio, sr=16000, profile=None: (True, 3.90, "主人")
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    asyncio.run(b._run_task("打开记事本", "麦克风"))
+outb = buf.getvalue()
+spb = {x.name: x for x in b.harness.turns[-1].spans}
+chk("[声纹] 主人(z=3.900, 主人)" in outb and spb["voiceprint"].note == "主人 z=3.90"
+    and b.vp_stat == {"checked": 1, "blocked": 0, "gray": 0}, "Bridge z 档：日志与 trace 标 z=")
+
 # 恢复全局（本进程退出即止，保持整洁）
 vp_gate.VP_DIR, vp_gate.VP_FILE, vp_gate.BACKUP_FILE, vp_gate.embed = _ORIG
 
