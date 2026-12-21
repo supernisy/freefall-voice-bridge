@@ -86,5 +86,8 @@ tts_provider = "auto"
 # 播报热停（add-tts-hotstop）：播报期间半开耳朵，喊「停/别说了/闭嘴」短句立刻掐掉播报（约 0.1-0.25s 生效）；
 #   自动过滤自己播报的回声，不会把自己掐了；off = 播报期间完全静音耳朵（只能听完）
 tts_interrupt = "on"
+# 播报中抢话执行（add-voice-barge-in）：播报时说出非停词的新指令（自动剥掉自己播报的回声）→ 立刻掐掉播报
+#   并把这句话送进正常链路（闸门→记忆→执行→播报）；需 tts_interrupt = "on"；off = 只保留热停（停词掐播报）
+barge_in = "on"
 # 编排 trace JSONL 路径（可选；留空时开日志则写 <log-dir>/traces.jsonl，--no-log 不写）
 # trace_file = "logs/traces.jsonl"

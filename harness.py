@@ -13,6 +13,8 @@
     / `tts`（真实语音：合成→播放 + 保留 `[播报]` 文本；提供方见 tts_providers.py）
   - 播报热停（add-tts-hotstop）：`hot_stop_hit`（短句停词判定）、`echo_like`（防自己播报回声误掐）、
     `TtsAnnouncer.stop()`（分块播放可被打断）；语音层在播报中半开耳朵，喊「停」立刻掐播报
+  - 播报抢话（add-voice-barge-in）：`echo_residual`（从听到文本剥掉播报回声，提取用户新话）——
+    供给 voice_bridge 在播报中听到非停词新指令时打断播报并转执行
   - 任何写文件/播报异常静默降级，绝不阻断主流程
 """
 import json
@@ -22,6 +24,7 @@ import re
 import threading
 import time
 from collections import Counter, OrderedDict
+from difflib import SequenceMatcher
 
 STAGES = ("ear", "gate", "voiceprint", "memory", "hand", "broadcast", "persist")
 STAGE_LABELS = {
@@ -236,6 +239,49 @@ def echo_like(heard, spoken):
         return True
     common = sum((Counter(h) & Counter(s)).values())
     return common >= 2 and common >= 0.7 * len(h) and len(h) <= len(s) + 6
+
+
+# ---------- 播报抢话（add-voice-barge-in）：从听到文本里剥掉自己播报的回声 ----------
+BARGE_MIN_CHARS = 2      # 抢话候选最短有效字数（剥回声/标点后）
+ECHO_MOSTLY_RATIO = 0.6  # 听到文本被播报文本覆盖 ≥ 此比例 → 判「大体是回声」
+
+
+def echo_residual(heard, spoken):
+    """播报回声剥离：返回听到文本里「不属于自己播报」的残余（用户新话，小写去标点形态）。
+
+    - 纯回声（相同/听到是播报片段/模糊重合 ≥ ECHO_MOSTLY_RATIO）→ ""
+    - 播报文本 + 用户插话（「已停止任务打开计算器」）→ 残余「打开计算器」
+    - 完全不像回声 / 未在播报 → 原 heard（_squash 后）
+    - 单字（「停」等已在热停前置处理）→ ""（不当新指令残余）
+    """
+    h = _squash(heard)
+    s = _squash(spoken)
+    if not h or len(h) <= 1:
+        return ""
+    if not s:
+        return h
+    if h == s or h in s:
+        return ""
+    if s in h:
+        return h.replace(s, "").strip()
+    if echo_like(h, s):
+        return ""
+    sm = SequenceMatcher(None, h, s, autojunk=False)
+    blocks = sm.get_matching_blocks()
+    matched = sum(b.size for b in blocks)
+    if matched and matched >= ECHO_MOSTLY_RATIO * len(h):
+        return ""  # 大体是回声（ASR 听错个别字的播报文本）→ 不当用户新话
+    if matched:
+        keep, pos = [], 0
+        for b in blocks:
+            if b.a > pos:
+                keep.append(h[pos:b.a])
+            pos = b.a + b.size
+        if pos < len(h):
+            keep.append(h[pos:])
+        residual = "".join(keep).strip()
+        return residual if len(residual) >= BARGE_MIN_CHARS else ""
+    return h
 
 
 class ConsoleAnnouncer:

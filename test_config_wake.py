@@ -53,6 +53,12 @@ chk(a == "stop", f"「停停停」→ stop ({w})")
 # 单字符串入参向后兼容
 a, c, w = vb.gate("电脑打开计算器", False, far, "电脑")
 chk(a == "task" and c == "打开计算器", "旧单串 wake 兼容")
+# 启动冷窗：新桥启动时不在跟进窗口（防 Windows 粗时钟同 tick 时 now - last_end == FOLLOWUP_SEC 误放行）
+class _ColdArgs:
+    workmem = "off"
+_bc = vb.Bridge(_ColdArgs())
+chk(_bc.last_end == 0.0 and vb.gate("打开记事本", False, _bc.last_end, W)[0] == "ignore"
+    and _bc._kws_open(time.time()) is False, "启动冷窗：新桥不算跟进窗口（首句需喊唤醒词）")
 # 空词表 = 关闭唤醒门
 a, c, w = vb.gate("打开计算器", False, far, [])
 chk(a == "task" and w == "唤醒门已关闭", "空词表关闭唤醒门")
