@@ -1,4 +1,5 @@
 """眼睛（add-eyes-ambient-vision，v0.18.0）：摄像头看人 + 看页面。
+二期（add-eyes-presence-watch，v0.19.0）：持续在场状态机 + 环境画面注入摘要见 eyes_watch.py / `watch` 子命令。
 
 最小可用、隐私可控的「定点观察」：
   - 只在显式语音指令（语音桥 --eyes on）或手动 CLI 时打开摄像头抓一帧，抓完释放；
@@ -13,6 +14,7 @@
   python eyes.py look                   # 抓帧 + 在场 + 多模态问答（不落盘）
   python eyes.py look --no-screen       # 只看摄像头
   python eyes.py look --question "我穿什么颜色的衣服" --json
+  python eyes.py watch --duration 15    # 眼睛二期：持续在场状态机（本地采样，不联网不落盘）
 """
 from __future__ import annotations
 
@@ -414,20 +416,32 @@ def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description="眼睛：摄像头看人 + 看页面（抓一帧，不常驻不落盘）")
     sub = ap.add_subparsers(dest="cmd")
-    for name in ("check", "look"):
+    for name in ("check", "look", "watch"):
         sp = sub.add_parser(name)
         sp.add_argument("--camera", type=int, default=DEFAULT_CAMERA_INDEX, help="摄像头设备号（默认 0）")
         sp.add_argument("--max-edge", type=int, default=DEFAULT_MAX_EDGE, help="摄像头帧长边上限（默认 640）")
-        sp.add_argument("--json", action="store_true", help="输出 JSON（不含图像数据）")
+        sp.add_argument("--json", action="store_true", help="输出 JSON（不含图像数据；watch 为 JSON lines）")
         if name == "look":
             sp.add_argument("--question", default=None, help="要问的问题（默认：在不在电脑前/状态/屏幕显示什么）")
             sp.add_argument("--no-screen", action="store_true", help="不抓屏幕，只看摄像头")
             sp.add_argument("--model", default=None, help="视觉模型名（默认复用 planner：qwen3.8-flash）")
             sp.add_argument("--base-url", default=None, help="OpenAI 兼容网关（默认复用 planner 网关）")
+        if name == "watch":
+            sp.add_argument("--interval", type=float, default=2.0, help="采样间隔秒（默认 2.0）")
+            sp.add_argument("--leave-sec", type=float, default=12.0, help="连续多久没脸判离开（默认 12）")
+            sp.add_argument("--arrive-frames", type=int, default=2, help="连续几帧有脸判在场（默认 2）")
+            sp.add_argument("--duration", type=float, default=0.0, help="跑多少秒自动退出（默认 0=Ctrl+C）")
     args = ap.parse_args(argv)
     if args.cmd is None:
         ap.print_help()
         return 2
+    if args.cmd == "watch":
+        import eyes_watch as ew
+        ew.watch_cli(duration=args.duration, camera_index=args.camera,
+                     interval=args.interval, leave_sec=args.leave_sec,
+                     arrive_frames=args.arrive_frames, max_edge=args.max_edge,
+                     json_out=args.json)
+        return 0
     if args.cmd == "check":
         info = {"camera_index": args.camera, "opencv": False, "frame": None}
         try:

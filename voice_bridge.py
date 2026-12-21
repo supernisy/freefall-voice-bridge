@@ -1,6 +1,6 @@
 """
 direct voice control bridge — 对着麦克风说话，直接驱动 freefall 执行。
-版本 0.18.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
+版本 0.19.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
 
 输入层细分（split-input-layer）：耳朵 = 可插拔 ASR 通道（asr_providers.py）
   - dashscope（默认）：Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
@@ -34,6 +34,8 @@ direct voice control bridge — 对着麦克风说话，直接驱动 freefall �
       并把这句话送进正常链路（闸门→记忆→执行→播报），不用等念完；--barge-in on|off（默认 on）
   - 眼睛（add-eyes-ambient-vision）：--eyes on 时，句首说「看看我/看看屏幕/用眼睛看一下」→ 按需抓一帧
       摄像头(+当前屏幕截图) → 本地人脸在场检测 + 多模态视觉问答 → 播报；不常驻不落盘不污染记忆
+  - 眼睛二期（add-eyes-presence-watch）：--watch on 后台每 N 秒本地人脸检测判主人在/离开（不联网不落盘），
+      状态画面摘要 [当前环境]（在场状态 + 最近一次视觉观察）注入 planner；--eyes-context auto|on|off
 
 用法：
   python voice_bridge.py                    # 真麦克风，真执行 (--live)
@@ -63,6 +65,7 @@ from harness import (Harness, get_announcer, announce_names, ECHO_TAIL_SEC,
                      MSG_MAX as _ANN_MSG_MAX, HOT_STOP_SWALLOW_SEC)
 from tts_providers import provider_names as tts_provider_names, normalize_rate, DEFAULT_TTS_PROVIDER
 import eyes as eyes_mod  # 眼睛（add-eyes-ambient-vision）：摄像头 + 屏幕视觉问答（cv2/PIL 懒加载）
+import eyes_watch as eyes_watch_mod  # 眼睛二期（add-eyes-presence-watch）：持续在场状态机 + 环境画面注入摘要
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREEFFALL_DIR = os.path.join(HERE, "src-freefall")
@@ -311,6 +314,8 @@ class Bridge:
         self.vp_stat = {"checked": 0, "blocked": 0}
         self._prep_cancel = None   # 待执行阶段（已过闸门、尚未进 hand）的取消信号：这期间说「停」也能刹
         self._vp_warm_task = None  # 声纹模型后台预热任务
+        self.ambient = None        # 环境账本（add-eyes-presence-watch）：在场状态 + 最近一次视觉观察摘要
+        self._watch = None         # 持续在场监测线程（PresenceWatcher；--watch on 时启动）
         self._wav_done_t = None  # 分段喂入完成时刻（收尾退出判定）
         # VAD 状态
         self.speaking = False
@@ -771,6 +776,63 @@ class Bridge:
         except Exception:
             pass
 
+    # ---- 眼睛二期（add-eyes-presence-watch）：持续在场状态机 + 环境画面注入 ----
+    def _eyes_context_on(self):
+        """环境注入开关：--eyes-context on|off|auto（默认 auto=eyes 或 watch 开启时才注入）。"""
+        v = str(getattr(self.args, "eyes_context", "auto") or "auto").strip().lower()
+        if v in ("on", "true", "1", "yes", "开"):
+            return True
+        if v in ("off", "false", "0", "no", "关"):
+            return False
+        return (getattr(self.args, "eyes", "off") == "on"
+                or getattr(self.args, "watch", "off") == "on")
+
+    def _ambient(self):
+        """环境账本（环境画面注入的摘要来源）：惰性创建（AmbientContext 自身线程安全）。"""
+        if getattr(self, "ambient", None) is None:
+            self.ambient = eyes_watch_mod.AmbientContext()
+        return self.ambient
+
+    def _ambient_text(self):
+        """生成并返回 [当前环境] 注入段（未开启/无信息时返回 ""，绝不抛异常）。"""
+        if not self._eyes_context_on():
+            return ""
+        try:
+            return self._ambient().environment_text()
+        except Exception:
+            return ""
+
+    def _start_watch(self):
+        """启动持续在场监测（--watch on / bridge.toml watch="on"）；失败自动降级不阻断启动。"""
+        if getattr(self.args, "watch", "off") != "on":
+            return False
+        if getattr(self, "_watch", None) is not None:
+            return True
+        try:
+            w = eyes_watch_mod.PresenceWatcher(
+                camera_index=int(getattr(self.args, "eyes_camera", 0) or 0),
+                interval=getattr(self.args, "watch_interval", eyes_watch_mod.DEFAULT_INTERVAL),
+                leave_sec=getattr(self.args, "watch_leave_sec", eyes_watch_mod.DEFAULT_LEAVE_SEC),
+                arrive_frames=getattr(self.args, "watch_arrive_frames",
+                                      eyes_watch_mod.DEFAULT_ARRIVE_FRAMES))
+            self._ambient().attach_watcher(w)
+            w.start()
+            self._watch = w
+            print("[眼睛] 持续在场监测线程已启动（本地采样，不联网不落盘不写记忆库）", flush=True)
+            return True
+        except Exception as e:
+            print(f"[眼睛] 持续在场监测启动失败（{type(e).__name__}: {e}）→ 跳过，不影响语音", flush=True)
+            return False
+
+    def _stop_watch(self):
+        w = getattr(self, "_watch", None)
+        if w is not None:
+            try:
+                w.stop()
+            except Exception:
+                pass
+            self._watch = None
+
     async def _run_eyes(self, text, trace):
         """眼睛观察分支（add-eyes-ambient-vision）：抓一帧摄像头（+屏幕）→ 本地在场 → 多模态问答 → 播报。
         只由 --eyes on + 句首观察指令 + 声纹通过后进入；不召回/不落档记忆库，不执行桌面操作。"""
@@ -796,6 +858,12 @@ class Bridge:
         if res.get("ok"):
             answer = str(res.get("answer") or "").strip()
             print(f"  [眼睛] 回答：{answer[:400]}", flush=True)
+            if answer:
+                # 眼睛二期（add-eyes-presence-watch）：缓存最近一次视觉观察摘要，供后续任务注入环境（不存图像/不落记忆库）
+                try:
+                    self._ambient().remember_look(answer, frames=res.get("frames"), presence=presence)
+                except Exception:
+                    pass
             trace.set_outcome("眼睛观察")
             await self._announce(trace, f"眼睛看到：{answer}" if answer else "眼睛没看清")
         else:
@@ -873,9 +941,18 @@ class Bridge:
             remember_res = None
             mem_txt = ""
             wm_txt = ""
+            env_txt = ""
             with trace.stage("memory") as msp:
                 notes = []
                 did_mem = False
+                # 眼睛二期（add-eyes-presence-watch）：环境画面摘要（在场状态 + 最近一次视觉观察）注入 planner
+                # 独立于 --mem（不召回/不落记忆库）；未开 --eyes-context 或没有任何环境信息时为空串、零影响
+                env_txt = self._ambient_text()
+                if env_txt:
+                    notes.append("环境注入")
+                    _lines = env_txt.splitlines()
+                    _first = _lines[1][:90] if len(_lines) > 1 else env_txt[:90]
+                    print(f"  [眼睛] 环境上下文注入 planner（{len(env_txt)} 字）：{_first}", flush=True)
                 if mem_on:
                     did_mem = True
                     # 口述「记住…」：写座舱库 L1 偏好（author=user-direct），不执行桌面任务
@@ -930,6 +1007,8 @@ class Bridge:
                 print("[继续听...]", flush=True)
                 return
             parts = []
+            if env_txt:
+                parts.append(env_txt)
             if wm_txt:
                 parts.append(wm_txt)
             if mem_txt:
@@ -1148,6 +1227,14 @@ class Bridge:
             print(f"[眼睛] 开：句首说「看看我 / 看看屏幕 / 用眼睛看一下」→ 摄像头(设备 "
                   f"{getattr(self.args, 'eyes_camera', 0)}) + 屏幕截图送视觉问答"
                   f"（按需抓一帧，不常驻不落盘；opencv 缺失会提示）", flush=True)
+        if getattr(self.args, "watch", "off") == "on":
+            print(f"[眼睛·监测] 开：每 {getattr(self.args, 'watch_interval', 2.0):.1f}s 本地人脸检测"
+                  f"（连续 {getattr(self.args, 'watch_arrive_frames', 2)} 帧判在场 / "
+                  f"{getattr(self.args, 'watch_leave_sec', 12.0):.0f}s 无人判离开；摄像头 "
+                  f"{getattr(self.args, 'eyes_camera', 0)}；不联网不落盘）", flush=True)
+        if getattr(self, "_eyes_context_on", None) and self._eyes_context_on():
+            print("[眼睛·环境注入] 开：任务前附 [当前环境]（在场状态 + 最近一次视觉观察摘要，"
+                  "≤400 字，不写记忆库；--eyes-context off 关闭）", flush=True)
 
     async def _run_text(self):
         """文字输入模式（add-text-input-mode）：打字即「你说的话」。
@@ -1161,17 +1248,22 @@ class Bridge:
         self._print_runtime_banner()
         raw = self.args.text
         if raw == "-":
+            # 眼睛二期（add-eyes-presence-watch）：交互式文字座舱也允许持续在场监测；单句模式不占摄像头
+            self._start_watch()
             interactive = sys.stdin.isatty()
             if interactive:
                 print("[文字座舱] 输入一句话（如「电脑，打开记事本」），空行或 Ctrl+C 退出。", flush=True)
-            while True:
-                try:
-                    line = await asyncio.to_thread(input, "你> " if interactive else "")
-                except (EOFError, KeyboardInterrupt):
-                    break
-                if not line.strip():
-                    break
-                await self.on_sentence(line.strip(), "文字")
+            try:
+                while True:
+                    try:
+                        line = await asyncio.to_thread(input, "你> " if interactive else "")
+                    except (EOFError, KeyboardInterrupt):
+                        break
+                    if not line.strip():
+                        break
+                    await self.on_sentence(line.strip(), "文字")
+            finally:
+                self._stop_watch()
         else:
             for line in str(raw).splitlines():
                 if line.strip():
@@ -1248,6 +1340,8 @@ class Bridge:
         if not self.args.stop_instant:
             print("[刹车] 即时刹车已关闭(--no-stop-instant)，退回句末判定", flush=True)
         self._print_runtime_banner()
+        # 眼睛二期（add-eyes-presence-watch）：--watch on → 启动持续在场监测线程（失败自动降级）
+        self._start_watch()
 
         stream = None
         pump_task = None
@@ -1487,6 +1581,7 @@ class Bridge:
                 await asyncio.wait(fire_tasks, timeout=10)
             if stream:
                 stream.stop(); stream.close()
+            self._stop_watch()  # 眼睛二期：停掉持续在场监测线程
             s = self.stat
             if s["instant_cand"] or s["sem_calls"]:
                 print(f"[刹车统计] 快路候选 {s['instant_cand']} 次 → 真刹 {s['instant_brake']} 次 | "
@@ -1689,6 +1784,34 @@ def apply_settings(args, cfg):
         args.eyes_camera = int(ec)
     except (TypeError, ValueError):
         args.eyes_camera = 0
+    # 眼睛二期（add-eyes-presence-watch）：持续在场状态机 + 环境画面注入
+    wv2 = getattr(args, "watch", None)
+    if wv2 is None:
+        wv2 = cfg.get("watch", "off")
+    args.watch = "on" if str(wv2).strip().lower() in ("on", "true", "1", "yes", "开") else "off"
+    if getattr(args, "watch_interval", None) is None:
+        args.watch_interval = cfg.get("watch_interval_sec", eyes_watch_mod.DEFAULT_INTERVAL)
+    try:
+        args.watch_interval = max(0.5, float(args.watch_interval))
+    except (TypeError, ValueError):
+        args.watch_interval = eyes_watch_mod.DEFAULT_INTERVAL
+    if getattr(args, "watch_leave_sec", None) is None:
+        args.watch_leave_sec = cfg.get("watch_leave_sec", eyes_watch_mod.DEFAULT_LEAVE_SEC)
+    try:
+        args.watch_leave_sec = max(args.watch_interval, float(args.watch_leave_sec))
+    except (TypeError, ValueError):
+        args.watch_leave_sec = max(args.watch_interval, eyes_watch_mod.DEFAULT_LEAVE_SEC)
+    if getattr(args, "watch_arrive_frames", None) is None:
+        args.watch_arrive_frames = cfg.get("watch_arrive_frames", eyes_watch_mod.DEFAULT_ARRIVE_FRAMES)
+    try:
+        args.watch_arrive_frames = max(1, int(args.watch_arrive_frames))
+    except (TypeError, ValueError):
+        args.watch_arrive_frames = eyes_watch_mod.DEFAULT_ARRIVE_FRAMES
+    evc = getattr(args, "eyes_context", None)
+    if evc is None:
+        evc = cfg.get("eyes_context", "auto")
+    evc = str(evc).strip().lower()
+    args.eyes_context = evc if evc in ("auto", "on", "off") else "auto"
     return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
             "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
             "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi, "mem": args.mem,
@@ -1701,7 +1824,11 @@ def apply_settings(args, cfg):
             "harness": args.harness, "announce": args.announce, "trace_file": args.trace_file,
             "tts_provider": args.tts_provider, "tts_voice": args.tts_voice, "tts_rate": args.tts_rate,
             "tts_interrupt": args.tts_interrupt, "barge_in": args.barge_in,
-            "eyes": args.eyes, "eyes_camera": args.eyes_camera}
+            "eyes": args.eyes, "eyes_camera": args.eyes_camera,
+            "watch": args.watch, "watch_interval": args.watch_interval,
+            "watch_leave_sec": args.watch_leave_sec,
+            "watch_arrive_frames": args.watch_arrive_frames,
+            "eyes_context": args.eyes_context}
 
 def main():
     ap = argparse.ArgumentParser()
@@ -1777,6 +1904,17 @@ def main():
     ap.add_argument("--eyes", choices=("on", "off"), default=None,
                     help="眼睛(默认 bridge.toml 或 off)：on 时句首说「看看我/看看屏幕/用眼睛看一下」→ 抓一帧摄像头(+屏幕)视觉问答并播报")
     ap.add_argument("--eyes-camera", type=int, default=None, help="摄像头设备号(默认 bridge.toml 或 0)")
+    ap.add_argument("--watch", choices=("on", "off"), default=None,
+                    help="眼睛二期·持续在场监测(默认 bridge.toml 或 off)：on 时后台每 N 秒本地人脸检测判主人在/离开"
+                         "（不联网不落盘），状态变化 + 最近一次观察摘要注入 planner")
+    ap.add_argument("--watch-interval", type=float, default=None, help="在场监测采样间隔秒(默认 bridge.toml 或 2.0)")
+    ap.add_argument("--watch-leave-sec", type=float, default=None,
+                    help="连续多久没检出人脸判「离开」(默认 bridge.toml 或 12s)")
+    ap.add_argument("--watch-arrive-frames", type=int, default=None,
+                    help="连续几帧检出人脸判「在场」(默认 bridge.toml 或 2，防单帧误检)")
+    ap.add_argument("--eyes-context", choices=("auto", "on", "off"), default=None,
+                    help="环境画面注入(默认 bridge.toml 或 auto)：把 [当前环境]（在场状态+最近一次视觉观察摘要）"
+                         "附在任务前给 planner；auto=eyes 或 watch 开时注入")
     ap.add_argument("--trace-file", default=None,
                     help="编排 trace JSONL 路径(默认：开日志时写 <log-dir>/traces.jsonl；--no-log 则不写)")
     ap.add_argument("--no-log", action="store_true", help="关闭会话日志落盘")
@@ -1802,7 +1940,7 @@ def main():
               f"asr={eff['asr']} planner={eff['planner_model']} "
               f"workmem={eff['workmem']}({eff['workmem_turns']}轮/{eff['workmem_ttl']:.0f}s) "
               f"executor={eff['executor']} harness={eff['harness']} announce={ann_disp} "
-              f"eyes={eff['eyes']} 停止词={eff['stop_words']}个", flush=True)
+              f"eyes={eff['eyes']} watch={eff['watch']} ctx={eff['eyes_context']} 停止词={eff['stop_words']}个", flush=True)
     try:
         asyncio.run(Bridge(args).run())
         print("[退出] 会话正常结束")

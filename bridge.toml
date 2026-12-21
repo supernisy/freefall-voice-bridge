@@ -96,5 +96,17 @@ barge_in = "on"
 eyes = "off"
 # 摄像头设备号（默认 0；多摄像头可改 1）
 eyes_camera = 0
+# 眼睛二期（add-eyes-presence-watch）：持续在场监测 + 环境画面注入
+#   on = 后台每 watch_interval_sec 秒抓一帧摄像头做本地人脸检测（不联网不落盘），判「主人在/离开」
+#        （连续 watch_arrive_frames 帧有脸 = 在场；连续 watch_leave_sec 秒无脸 = 离开）；
+#        状态翻转（arrive/leave）与最近一次视觉观察摘要由语音桥附在任务前注入 planner；
+#        off = 关闭（默认）。注意：on 会周期占用摄像头（指示灯会亮）
+watch = "off"
+# 采样间隔（秒）；离开判定秒数（不小于间隔）；入场确认帧数（≥1，防单帧误检）
+watch_interval_sec = 2.0
+watch_leave_sec = 12.0
+watch_arrive_frames = 2
+# 环境画面注入（[当前环境] 段，≤400 字，不写记忆库）：auto = eyes 或 watch 开时注入 | on = 总是注入 | off = 关闭
+eyes_context = "auto"
 # 编排 trace JSONL 路径（可选；留空时开日志则写 <log-dir>/traces.jsonl，--no-log 不写）
 # trace_file = "logs/traces.jsonl"

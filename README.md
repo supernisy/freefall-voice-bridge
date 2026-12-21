@@ -26,6 +26,8 @@
             播报抢话：播报中听到非停词新指令（自动剥掉播报回声）→ 掐播报并转执行（--barge-in on|off）
             眼睛（v0.18.0，--eyes on）：句首「看看我/看看屏幕/用眼睛看一下」→ 按需抓一帧摄像头+屏幕
                   → 本地 Haar 人脸在场 + 多模态视觉问答（eyes.py；默认 off、不常驻不落盘不污染记忆）
+            眼睛二期（v0.19.0，--watch on）：后台每 2s 本地人脸检测判主人在/离开（不联网不落盘）
+                  → 状态变化 + 最近一次观察摘要 [当前环境] 注入 planner（--eyes-context auto|on|off）
 ```
 
 设计原则：**能在本地规则解决的绝不进模型**——闸门、安全确认（decider=local）、
@@ -245,6 +247,25 @@ python voice_bridge.py --eyes on         # 语音入口：说「电脑，看看�
 - **触发词**：「看看我 / 看看屏幕 / 看看画面 / 看看周围 / 用眼睛看一下 / 你看到我了吗 / 你在看什么…」；「看看我的文件」「眼睛疼」不触发
 - `test_eyes.py` **84/84**（触发词 / 在场阈值 / 请求体与响应解析 / 降级 / CLI / 语音桥集成全部隔离注入，不碰真摄像头不联网）；真机实测 `eyes.py check`/`look` 与 `voice_bridge.py --eyes on --text "电脑，看看我"` 均成功（本地人脸检测 + 多模态回答 + 播报 + 编排 `眼睛观察`）
 
+### 眼睛二期：持续在场状态机 + 环境画面注入（v0.19.0，`eyes_watch.py` + `--watch on`）
+
+让座舱「一直知道你在不在、刚才画面里是什么」——后台低频本地采样 + 状态翻转事件，不靠每轮传图/每帧调 VLM：
+
+```bash
+python eyes.py watch --duration 15        # 真机看 15 秒：本地人脸检测，状态翻转打印（--json = JSON lines）
+python eyes.py watch --interval 2 --leave-sec 12 --arrive-frames 2
+python voice_bridge.py --watch on         # 语音桥开启持续监测；任务前自动附 [当前环境] 给 planner
+python voice_bridge.py --watch on --eyes on   # 监测 + 按需观察（「看看我/看看屏幕」观察结果会缓存进环境）
+```
+
+- **状态机**（`PresenceMachine`）：`away ↔ present`——连续 2 帧有脸 → 在场（`arrive` 事件）；在场时按最近一次有脸计时，连续 12 秒没脸 → 离开（`leave` 事件）；单帧漏检不误判离开；`seen` 区分「从未见过」与「离开」
+- **采样监测**（`PresenceWatcher`）：后台线程每 2s 抓一帧摄像头 → 本地 Haar 人脸检测（纯 CPU、不联网、不落盘图像、不写记忆库）；摄像头/检测异常 → `available=False` 不崩、状态保持；`start/stop` 幂等
+- **环境画面注入**（`AmbientContext` → `[当前环境]` ≤400 字）：在场状态（在场/不在+离开多久/尚未检测到/摄像头不可用）+ 120s 内状态变化 + 15 分钟内最近一次视觉观察（来源 摄像头+屏幕、年龄、回答截 ~120 字、本地在场摘要）+ 尾注「可能已过时，需要时请说看看我/看看屏幕」；无信息返回空串、零影响；**不进入记忆检索/落库入参、不写记忆库**
+- **注入位置**：`_run_task` 记忆段把 `[当前环境]` 放在 `[本次任务]` 之前（顺序：环境 → 会话上下文 → 相关记忆 → 本次任务），打印 `[眼睛] 环境上下文注入 planner（N 字）`，trace 记忆段 note 记「环境注入」
+- **开关**：`--watch on|off`（默认 **off**）、`--watch-interval`（默认 2.0）、`--watch-leave-sec`（默认 12.0）、`--watch-arrive-frames`（默认 2）、`--eyes-context auto|on|off`（默认 **auto** = eyes 或 watch 开时注入）；`bridge.toml` 同名键；CLI > toml > 默认；非法值回退
+- **隐私/成本**：watch 默认 off；on 时仅本地检测（不联网不落盘），会周期性占用摄像头（指示灯闪）；VLM 画面理解仍只在按需 `look()` 时发生（事件驱动/拉取式，不后台每帧烧钱）；选型零新 pip 包（venv 已有 opencv 4.13 Haar；mediapipe 镜像下载实测卡住已放弃，YuNet 模型 LFS 指针失败，detector 可注入留升级口）
+- `test_eyes_watch.py` **91/91**（状态机/采样/降级/线程/环境摘要/过期与截断/CLI/配置/横幅/桥注入/观察缓存/启动异常降级；全隔离假摄像头+假 detector+假时钟）；真机 `eyes.py watch --duration 8`（本地采样 2 次无脸 → away）与 `voice_bridge.py --watch on --text - --fake-busy 1 --mem off --no-log`（注入 80 字 + trace 环境注入）通过
+
 ### 语音会话工作记忆（v0.10.0，指代上下文）
 
 车机记忆的灵魂：说完「打开计算器窗口」，再说「把它再放大一点」「换一个」「刚才那个」「关掉它」，现在 planner 能接得住了：
@@ -357,6 +378,7 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 - [x] 播报抢话（v0.16.0，add-voice-barge-in）：播报中说出非停词新指令 → 剥播报回声 → 掐播报并转执行（`echo_residual` + `--barge-in on|off`）；尾巴期接续 / delta 静默兜底 / 抢话轮次声纹跳过
 - [x] 座舱↔个人记忆显式搬运（v0.17.0，add-memory-carry）：`mem_carry.py`（`status` / `personal-to-cabin` / `cabin-to-personal`），默认 dry-run、`--apply` 前备份后 rebuild、`--since/--type/--keyword` 筛选、冲突保守不覆盖、`--json` 为将来定时/实时同步留口
 - [x] 眼睛：摄像头看人 / 看页面（v0.18.0，add-eyes-ambient-vision）：`eyes.py`（`check`/`look`、本地 Haar 人脸在场检测、摄像头帧+屏幕帧多模态问答、降级）、触发词、`--eyes on` 语音入口（不污染记忆）、`--eyes-camera`
+- [x] 眼睛二期：持续在场状态机 + 环境画面注入（v0.19.0，add-eyes-presence-watch）：`eyes_watch.py`（`PresenceMachine` away↔present / `PresenceWatcher` 后台本地采样 / `AmbientContext` `[当前环境]` ≤400 字 / `watch_cli`）、`eyes.py watch`、`--watch`/`--watch-interval`/`--watch-leave-sec`/`--watch-arrive-frames`/`--eyes-context`、`[当前环境]` 注入 planner（不改记忆入参）
 - [ ] 记忆自动同步（2026-12-21 正式立项 `add-memory-auto-sync`，活跃提案 0/14 待排期）：`mem_sync.py` 定期调度层（默认 off 只报告 / add-only 仅自动新增；锁 + 审计 + 计划任务；实时 Phase C 另开）
 
 ## License
