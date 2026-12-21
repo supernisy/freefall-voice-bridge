@@ -1,6 +1,6 @@
 """
 direct voice control bridge — 对着麦克风说话，直接驱动 freefall 执行。
-版本 0.21.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
+版本 0.22.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
 
 输入层细分（split-input-layer）：耳朵 = 可插拔 ASR 通道（asr_providers.py）
   - dashscope（默认）：Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
@@ -72,6 +72,7 @@ import eyes as eyes_mod  # 眼睛（add-eyes-ambient-vision）：摄像头 + 屏
 import eyes_watch as eyes_watch_mod  # 眼睛二期（add-eyes-presence-watch）：持续在场状态机 + 环境画面注入摘要
 import command_mailbox as mbx_mod  # 指令邮箱（add-command-mailbox）：执行中听到的话排队/改口/停止
 import mem_distill as distill_mod  # 记忆写入蒸馏（add-memory-distill）：队列 + LLM 蒸馏才写长期库
+import fast_cmd  # 短指令快路径（add-fast-command-path）：5 类确定短命令本地直办，其余回退 planner
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREEFFALL_DIR = os.path.join(HERE, "src-freefall")
@@ -763,6 +764,31 @@ class Bridge:
         print(f"  [提示] {reason}（当前没有任务在执行）", flush=True)
         return False
 
+    # ---- 短指令快路径（add-fast-command-path）：5 类确定短命令本地直办，其余回退原执行器 ----
+
+    def _fast_cmd_on(self):
+        return getattr(self.args, "fast_cmd", "on") != "off"
+
+    async def _fast_hand(self, fm, task_text, hsp):
+        """在 hand 段执行一条已命中的短指令：成功返回 0（本地动作，不调 planner）；
+        动作失败/异常 → 打印原因并回退原执行器（绝不让快路径成为新故障点）。"""
+        t0 = time.time()
+        try:
+            frc, tag, detail = await asyncio.to_thread(fast_cmd.run, fm, self)
+        except Exception as e:
+            frc, tag, detail = 1, "", f"{type(e).__name__}: {e}"
+        ms = (time.time() - t0) * 1000
+        if frc == 0:
+            self.last_actions = [tag] if tag else []
+            hsp.note = f"快路径·{tag} ({ms:.0f}ms)"
+            tail = f" | {detail}" if detail else ""
+            print(f"  [快路径] 命中 {fm.kind}：{fm.text} → {tag}（{ms:.0f}ms）{tail}", flush=True)
+            return 0
+        print(f"  [快路径] 动作失败（{detail or frc}）→ 回退执行器", flush=True)
+        rc = await asyncio.to_thread(self.execute, task_text)
+        hsp.note = f"快路径失败→回退 · 退出码 {rc}"
+        return rc
+
     # ---- 指令邮箱（add-command-mailbox）：执行中听到的话排队 / 改口 / 停止清空 ----
 
     def _mailbox_on(self):
@@ -1210,6 +1236,14 @@ class Bridge:
                 trace.set_outcome("已取消（待执行）")
                 print("  [提示] 已取消待执行任务（尚未开始执行）", flush=True)
                 return
+            # 短指令快路径（add-fast-command-path）：5 类确定短命令本地被模板整句命中 → 本地直办，
+            # 不起 freefall 子进程、不调 planner；未命中/护栏拦下/关闭/dry-run/fake-busy 一律照旧走执行器
+            fast_hit = None
+            if self._fast_cmd_on() and not self.args.dry_run and not self.args.fake_busy:
+                try:
+                    fast_hit = fast_cmd.match(cleaned)
+                except Exception as e:
+                    print(f"  [快路径] 匹配异常（{type(e).__name__}）→ 回退执行器", flush=True)
             self.busy = True
             self._prep_cancel = None  # 进 hand 后改由 proc.kill 制动，不再走待执行取消
             self.t0 = time.time()
@@ -1219,6 +1253,8 @@ class Bridge:
                     if self.args.fake_busy:
                         rc = await self._fake_busy(self.args.fake_busy)
                         hsp.note = f"假任务{self.args.fake_busy}s"
+                    elif fast_hit is not None:
+                        rc = await self._fast_hand(fast_hit, task_text, hsp)
                     else:
                         rc = await asyncio.to_thread(self.execute, task_text)
                         hsp.note = f"退出码 {rc}"
@@ -1398,6 +1434,10 @@ class Bridge:
         """执行器 + 记忆档位横幅（语音模式与文字模式共用，口径一致）。"""
         ex = get_executor(self.args.executor)
         print(f"[执行器] {ex.name}（可插拔；能力: {', '.join(sorted(ex.capabilities)) or '基础'}）", flush=True)
+        if self._fast_cmd_on():
+            print(f"[快路径] 开：{fast_cmd.describe()}（--fast-cmd off 关闭）", flush=True)
+        else:
+            print("[快路径] 已关闭（--fast-cmd off）：所有指令照旧交执行器/planner", flush=True)
         if self.args.mem == "off":
             print("[记忆] 已关闭（--mem off）", flush=True)
         else:
@@ -2067,6 +2107,11 @@ def apply_settings(args, cfg):
         args.mailbox_max = max(1, min(20, int(mbm)))
     except (TypeError, ValueError):
         args.mailbox_max = mbx_mod.MAILBOX_MAX
+    # 短指令快路径（add-fast-command-path）：on|off 默认 on；5 类本地动作命中即执行，其余回退 planner
+    fcv = getattr(args, "fast_cmd", None)
+    if fcv is None:
+        fcv = cfg.get("fast_cmd", "on")
+    args.fast_cmd = "off" if str(fcv).strip().lower() in ("off", "false", "0", "no", "关") else "on"
     # 记忆写入蒸馏（add-memory-distill）：on|off 默认 on；批量阈值/队列路径可调
     mdv = getattr(args, "mem_distill", None)
     if mdv is None:
@@ -2105,6 +2150,7 @@ def apply_settings(args, cfg):
             "watch_arrive_frames": args.watch_arrive_frames,
             "eyes_context": args.eyes_context,
             "mailbox": args.mailbox, "mailbox_max": args.mailbox_max,
+            "fast_cmd": args.fast_cmd,
             "mem_distill": args.mem_distill, "distill_batch": args.distill_batch,
             "distill_queue": args.distill_queue}
 
@@ -2204,6 +2250,10 @@ def main():
                          "含改口词→中止当前任务改做新话；说「停」清空队列；off=旧行为（执行中听到的话丢弃）")
     ap.add_argument("--mailbox-max", type=int, default=None,
                     help="邮箱容量上限条数(默认 bridge.toml 或 5，范围 1~20)")
+    ap.add_argument("--fast-cmd", choices=("on", "off"), default=None,
+                    help="短指令快路径(默认 bridge.toml 或 on)：开/关应用、音量/静音、锁屏、显示桌面、截图"
+                         "5 类短命令本地模板命中就直接执行(不调 planner/不起 freefall 子进程)；"
+                         "其余/失败/复杂句照旧回退 planner；off=全部走原执行器")
     ap.add_argument("--mem-distill", choices=("on", "off"), default=None,
                     help="记忆写入蒸馏(默认 bridge.toml 或 on)：任务完成只进本地队列，满批/会话结束由 LLM "
                          "蒸馏出稳定偏好(L1)/场景技能(L2)+1条L3摘要才写长期库；off=不落长期库")
@@ -2237,7 +2287,7 @@ def main():
               f"vad_thr={eff['vad_thr']} kws={eff['kws']} roi={eff['roi']} mem={eff['mem']} "
               f"asr={eff['asr']} planner={eff['planner_model']} "
               f"workmem={eff['workmem']}({eff['workmem_turns']}轮/{eff['workmem_ttl']:.0f}s) "
-              f"executor={eff['executor']} harness={eff['harness']} announce={ann_disp} "
+              f"executor={eff['executor']} fast_cmd={eff['fast_cmd']} harness={eff['harness']} announce={ann_disp} "
               f"eyes={eff['eyes']} watch={eff['watch']} ctx={eff['eyes_context']} "
               f"mailbox={eff['mailbox']}(max{eff['mailbox_max']}) "
               f"distill={eff['mem_distill']}({eff['distill_batch']}条/批) 停止词={eff['stop_words']}个", flush=True)

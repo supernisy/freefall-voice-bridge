@@ -98,6 +98,12 @@ barge_in = "on"
 #   off = 旧行为：执行中听到的话丢弃（停止词仍放行刹车）
 mailbox = "on"
 mailbox_max = 5
+# 短指令快路径（add-fast-command-path，v0.22.0）：常见确定短命令不经 planner/freefall 子进程，本地直办
+#   on  = 开/关应用、音量/静音、锁屏、显示桌面、截图 5 类短句由 HassIL 句子模板整句命中 → 本地执行（毫秒级）；
+#         复杂句/多步/指代/没命中/动作失败一律照旧交 planner，功能不少
+#   off = 全部照旧走执行器/planner
+#   自定义应用：同目录 fast_commands.toml 的 [apps.名称] exe=… close=… aliases=[…]
+fast_cmd = "on"
 # 记忆写入蒸馏（add-memory-distill，v0.20.0）：长期库只由蒸馏器写，不逐句照抄
 #   on  = 任务完成只追加进本地蒸馏队列（不直接写库）；队列满 distill_batch 条或会话结束 → LLM 蒸馏出
 #         稳定偏好(L1 semantic)/场景技能(L2 procedural) + 1 条 L3 批量摘要，才写入座舱库；一次性操作丢弃

@@ -31,6 +31,8 @@
             眼睛二期（v0.19.0，--watch on）：后台每 2s 本地人脸检测判主人在/离开（不联网不落盘）
                   → 状态变化 + 最近一次观察摘要 [当前环境] 注入 planner（--eyes-context auto|on|off）
             指令邮箱（v0.20.0，--mailbox on）：执行中说的话排队接力；含改口词→中止当前任务+新话插最前；喊「停」清空邮箱
+            短指令快路径（v0.22.0，--fast-cmd on）：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类短句
+                  → HassIL 句子模板整句命中即本地直办（毫秒级，不调 planner/不起 freefall 子进程）；其余/失败回退 planner
             记忆写入蒸馏（v0.20.0，--mem-distill on）：任务经历不直接落库，满批（8 条）或会话结束由 LLM 蒸馏后再写
 ```
 
@@ -80,6 +82,7 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `--tts-interrupt on|off`（播报热停，默认 on：播报中喊「停」立刻掐掉播报）、
 `--barge-in on|off`（播报抢话，默认 on：播报中说出新指令→掐播报并执行）、`--trace-file`（trace JSONL 路径）、
 `--mailbox on|off`（指令邮箱，默认 on）/ `--mailbox-max N`（最多排几条，默认 5）、
+`--fast-cmd on|off`（短指令快路径，默认 on：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类短命令本地 HassIL 模板命中即执行，不调 planner、不起 freefall 子进程；其余/失败/复杂句照旧交 planner）、
 `--mem-distill on|off`（记忆写入蒸馏，默认 on）/ `--distill-batch N`（满几条蒸馏一次，默认 8）/ `--distill-queue path`（蒸馏队列 JSONL，默认 `~/.freefall-bridge/distill_queue.jsonl`）。
 
 ### 输入层细分（v0.11.0，耳朵可换：云端 / 本地离线 + 新 AI 可切）
@@ -324,6 +327,36 @@ python voice_bridge.py --watch on --eyes on   # 监测 + 按需观察（「看�
 - **开关**：`--mailbox on|off`（默认 **on**）+ `--mailbox-max` + `bridge.toml: mailbox / mailbox_max`；`off` 恢复旧行为（执行中非停词丢弃 `[过滤]`）
 - `test_command_mailbox.py` **70/70**（改口判定/提取含 voice-ctl 规则：句中改口/无停顿改口/句尾作废/光杆否定/不误伤「提醒我不对账」；队列边界、入队打印/插队/满员、停止清空、`Bridge.run()` 假通道端到端：排队接力 / 改口中止 / 停止清空 / off 旧行为）
 
+### 短指令快路径：5 类短命令本地直办，不调大模型（v0.22.0，`--fast-cmd` + `fast_cmd.py`）
+
+以前每句「打开记事本」「静音」都要起 freefall 子进程 + 让 planner 模型多轮想按键（实测执行段 5.6 / 8.1 / 11.1 秒）；这些是确定的本地动作，不需要每句重新想。现在：
+
+```text
+[听懂] 打开记事本
+  [快路径] 命中 open_app：打开记事本 → launch notepad.exe（45ms） | 已启动 记事本
+  [播报] 任务完成（耗时 0.0s，动作 1 条）
+[编排] #1 文字 总=48.9ms | 闸门=0.2ms(唤醒:电脑) 记忆=0.0ms(关闭) 执行=45.4ms(快路径·launch notepad.exe (45ms)) … → 任务成功
+```
+
+- **首批 5 类本地动作（白名单，不绕任何闸门）**：
+  | 类 | 说法示例 | 本地怎么干 |
+  |---|---|---|
+  | 开应用 | 打开记事本 / 启动计算器 / 开画图 / 运行 cmd | `Popen(exe)`（DETACHED，不占管道） |
+  | 关应用 | 关掉画图 / 关闭记事本 / 退出任务管理器 | `taskkill /IM <proc> /F`（本来没运行 128 视为成功） |
+  | 音量/静音 | 音量调大一点 / 把音量调到 30 / 音调到百分之五十 / 静音 / 取消静音 | `pycaw`（Windows Core Audio）读标量 ±10% 或设 N%，`SetMute` |
+  | 锁屏 / 显示桌面 | 锁屏 / 锁定屏幕 / 显示桌面 / 最小化全部 / 回到桌面 | `LockWorkStation()` / 模拟 Win+D |
+  | 截图 | 截图 / 截个图 / 截屏 | `PIL.ImageGrab` 存 PNG 到 `~/Desktop`（无则 `~/Pictures`；`FREEFALL_FAST_SCREENSHOT_DIR` 可改）`screenshot-YYYYmmdd-HHMMSS.png`，同秒加 `-2` 防覆盖 |
+  内置应用：记事本 notepad.exe、计算器 calc.exe、画图/画板 mspaint.exe、资源管理器/文件管理器 explorer.exe（**不可关闭**，避免把桌面杀了）、命令提示符/命令行/终端 cmd.exe、任务管理器 taskmgr.exe；别名（notepad/calculator/mspaint/cmd/taskmgr）也认。
+- **识别借开源 HassIL（Home Assistant Intent Language，Apache-2.0，`hassil 3.13.1` 已装进 venv312）**：把中文整句写成模板（`[请|帮我|麻烦|给我]` 可选前缀、`(打开|启动|开|运行)` 必选候选、`{app_open}` / `{level}` 槽位），由 hassil 编译并**整句**匹配——不是手写 if/正则枚举。中文模板中词元间不加空格；`[...]` 在 HassIL 里是「可省略组」、必选候选用 `(...)`（踩过 `[打开|启动]` 整组可省导致「记事本」也能匹上的坑，已加用例锁住）。
+- **护栏（先于模板，命中任一就不接、交回 planner）**：空文本、去标点后 > 16 字、含多步连接词/开放动作/指代词（然后 / 接着 / 并且 / 而且 / 顺便 / 同时 / 之后 / 输入 / 打字 / 搜索 / 查一下 / 下载 / 删除 / 保存 / 复制 / 粘贴 / 发给 / 移动 / 放大 / 缩小 / 最大化 / 那个 / 这个 / 刚才 / 上一 / 它 / 继续 / 网页 / 页面…）。所以「打开记事本然后输入hello」「关掉它」「帮我看看刚才那个文件夹里有什么」都不会误走快路径。
+- **回退兜底（绝不比现在差）**：没命中、有歧义、护栏拦下、`--fast-cmd off`、`--dry-run`、`--fake-busy` 一律照旧走原执行器；**命中但动作失败/抛异常**（应用不存在、音量接口不可用）→ 打印 `[快路径] 动作失败(…) → 回退执行器` 并照旧交 planner，trace 记 `快路径失败→回退 · 退出码 N`。
+- **其余链路原样保留**：唤醒门 / 声纹门 / 记忆召回 / 口述记住 / 眼睛分流 / 指令邮箱 / 抢话 / 热停 / 停止词 / 播报 / 工作记忆 / 落档；成功后 `last_actions` 记 `launch notepad.exe` 等（「关掉它」「再大一点」的上下文照常可用），trace 执行段 note 为 `快路径·<tag> (<ms>ms)`。
+- **自定义应用（不改代码）**：同目录 `fast_commands.toml`（带注释示例已建）写 `[apps."网易云音乐"]`（TOML 裸键只认 ASCII，中文名要加引号）`exe = "C:/…/cloudmusic.exe"`、`close = true`、`aliases = ["网易云"]`；同名覆盖内置；坏配置静默回退内置表；说「打开网易云」就命中。`python fast_cmd.py "打开记事本"` 可只匹配不执行自检。
+- **开关/配置**：`--fast-cmd on|off`（默认 **on**）+ `bridge.toml: fast_cmd = "on"`；横幅 `[快路径] 开：…` / `[快路径] 已关闭（--fast-cmd off）`；`[配置]` 行含 `fast_cmd=`。
+- **依赖**：`hassil`（3.13.1，纯 Python，带 PyYAML + unicode-rbnf）与 `pycaw`（音量，带 comtypes/psutil）只装在项目 venv312；hassil 缺失 → `match` 恒 None（等价关闭不崩），音量接口不可用 → 动作失败回退 planner。
+- **实测（本机 2026-12-21 真机冒烟）**：`打开记事本` 快路径 45ms、`音量调到10` 85ms（0.05→0.10，测完已恢复原值/原静音）、`关闭记事本` 130ms、`截图` 173ms（PNG 451KB 落盘）；对照 v0.21.0 时代同一句执行段 5.6 / 8.1 / 11.1 秒。锁屏/显示桌面为避免打断会话只走假后端单测。
+- `test_fast_cmd.py` **102/102**（识别：内置/别名/自定义 toml/音量槽位/中文数词/百分之/语气词/空格容错；护栏：多步/指代/过长/光杆动词/光应用名；动作假后端：Popen/taskkill/128/音量步进夹紧/静音/锁屏/Win+D/截图命名防覆盖；失败抛错；配置优先级/非法回退/`--fast-cmd` 参数/bridge.toml/横幅两态；`Bridge._run_task` 端到端：命中不调 execute、记 `last_actions`/trace、动作失败回退、`off`/`dry-run`/`fake-busy` 跳过、match 异常回退、真实 match 全链路；CLI 自检）
+
 ### 记忆写入蒸馏：先蒸馏再记忆（v0.20.0，`mem_distill.py` + `--mem-distill on`）
 
 以前每个任务完成都照抄一条 L3 进座舱库（流水账冲淡召回与预算）；现在对齐业界「写入前先蒸馏」：
@@ -412,6 +445,7 @@ tts_interrupt = "on"       # 播报热停：播报中喊「停/别说了/闭嘴�
 barge_in = "on"            # 播报抢话：播报中说出新指令→掐播报并转执行（off=只保留热停）
 mailbox = "on"             # 指令邮箱：执行中说的话排队接力 / 改口中止 / 「停」清空（off=旧过滤）
 mailbox_max = 5            # 邮箱最多排几条（1~20）
+fast_cmd = "on"            # 短指令快路径（v0.22.0）：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类短句 HassIL 模板命中本地直办（off=全部走原执行器/planner）
 mem_distill = "on"         # 记忆写入蒸馏：任务经历入队，满批或会话结束蒸馏入 L1/L2 + 摘要 L3（off=不落库）
 distill_batch = 8          # 满几条经历蒸馏一次（1~50）
 # distill_queue = ""       # 蒸馏队列 JSONL 路径（留空默认 ~/.freefall-bridge/distill_queue.jsonl）
@@ -473,6 +507,7 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 - [x] 指令邮箱（v0.20.0，add-command-mailbox）：`command_mailbox.py`（Queue 排队 / Steer 改口 / Cancel 清空）+ `_mailbox_accept` / `_kick_mailbox` 接线、`--mailbox on|off`、`--mailbox-max`、接力轮声纹跳过、停止清空
 - [x] 记忆写入蒸馏（v0.20.0，add-memory-distill）：`mem_distill.py`（JSONL 队列 → 满批/会话结束 LLM 蒸馏 L1/L2 + 1 条 L3 摘要 → 去重写 LMR）、`prune-l3` 旧流水备份后软删、`--mem-distill`/`--distill-batch`/`--distill-queue`
 - [x] 流式播报（v0.21.0，add-streaming-tts）：`stream_tts.py` 分句器（借 LiveKit `_basic_sent.py` 规则：缩写/域名/小数点保护、短句合并、超长弱标点切块、括号保护）+ `TtsAnnouncer` 后台逐句合成预取、主线程边收边播、热停立刻掐断、句级缓存、`--tts-stream on|off`；`command_mailbox` 改口判定换 voice-ctl 规则
+- [x] 短指令快路径（v0.22.0，add-fast-command-path）：`fast_cmd.py`（借 Home Assistant HassIL 句子模板整句识别：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类本地动作；护栏拦多步/指代/过长；`fast_commands.toml` 自定义应用）+ `voice_bridge` hand 段分流（命中毫秒级直办不调 planner/不起 freefall 子进程；失败/未命中回退执行器；`--fast-cmd on|off` 默认 on）
 - [ ] 记忆自动同步（2026-12-21 正式立项 `add-memory-auto-sync`，活跃提案 0/14 待排期）：`mem_sync.py` 定期调度层（默认 off 只报告 / add-only 仅自动新增；锁 + 审计 + 计划任务；实时 Phase C 另开）
 
 ## License
