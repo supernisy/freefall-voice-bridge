@@ -3,8 +3,17 @@
 背景（2026-12-21 用户反馈）：执行 A 指令期间说 B，旧逻辑一律 `[过滤] 任务期间听到的话不执行` 丢弃；
 但用户改口/补一句时，B 不应该消失。业界做法（Kiro Steer/Queue/Cancel、OpenAI Realtime 打断与取消分离）：
   - Queue 排队：任务执行中听到的新话入邮箱，当前任务结束后自动接着执行（FIFO）
-  - Steer 改口：话里带「不对 / 改成 / 换成 / 应该是 / 说错了…」→ 清空旧队列、中止当前任务、新话排最前
+  - Steer 改口：话里带改口/更正标记 → 清空旧队列、中止当前任务、新话排最前
   - Cancel 停止：停止词路径（即时刹车 / 层2）照旧生效，并清空邮箱（停止 = 全停，不用再补话）
+
+改口判定的词表与规则不自己拍脑袋枚举——v0.21.0 起借自开源项目 xubochen520/voice-ctl
+（`voice_ctl/lexicon.py` 的 CORRECTION_MARKERS / NEGATIONS / TRAILING_GLUE 与
+`detect_correction` 的两条规则）：
+  - 更正标记（说错了/不对/呸/口误/当我没说…）：从最右标记开始试——
+    A. 标记后面还跟着一条像样的新指令（标记在句首/停顿后，或后面以开关动词开头）→ 改口，取后半句；
+    B. 标记在句尾或整句只有标记（「打开记事本，不对」「呸」「说错了」）→ 整句作废（只停不执行）。
+  - voice-ctl 的「算了/取消」不进更正标记（实测「打开微信，算了」会误作废整句）。
+  - 额外保留我们自己的替换引导词「改成/改为/换成/换个/应该是」（桌面通用指令没有固定的开关动词）。
 
 本模块只放纯逻辑（判定/队列/分类），不碰 asyncio / 进程；语音桥接线在 voice_bridge.py。
 """
@@ -15,62 +24,145 @@ from collections import deque
 MAILBOX_MAX = 5           # 邮箱容量上限（防止连续说话堆太长；满了明确提示丢弃）
 MAILBOX_MODES = ("on", "off")
 
-# 改口（Steer）词：句首「不对 / 不是… / 说错了 / 改口 / 应该是…」或句中「改成 / 换成 / 换个 / 不是要…」
-_STEER_START_RE = re.compile(
-    r"^(?:不对|不是(?!吗|不|挺|很|说)|说错了?|搞错了?|改口|应该是|重来|重新(?:说|来)|换个|换成|改成|改为)")
-_STEER_ANY_RE = re.compile(
-    r"(?:不对|说错了?|搞错了?|改口|改成|改为|换成|换个|应该是|"
-    r"不是(?:要|让|这个|这么|打开|做|那个)|不要(?:这个|打开|做|那个)|先别)")
+# ---- 词表/规则：借自 xubochen520/voice-ctl（voice_ctl/lexicon.py），按其注释里的实测教训保留 ----
+_PUNCT = " \t\r\n,，。.!！?？、;；:：~～…\"'“”‘’「」『』()（）【】"
+# 停顿分隔符写成显式字符类（voice-ctl 教训：不能写 [,，。;；!！?？\s] 这种区间，会把汉字当分隔符）
+_CLAUSE_SEP = re.compile(r"[,，。.．;；:：!！?？~～、\s]+")
+TRAILING_GLUE = ("一下子", "一下", "好不好", "好吗", "好么", "谢谢", "吧", "啊", "呀", "呢", "哦", "嘛", "了")
+OPEN_VERBS = ("打开", "开启", "启动", "运行", "开一下", "开个", "进入", "切换到", "切换至", "切到", "跳到", "去", "上", "开")
+CLOSE_VERBS = ("关闭", "关掉", "关了", "关上", "退出", "结束", "停止", "终止", "关")
+FORCE_VERBS = ("强制关闭", "强制关掉", "强制退出", "强制结束", "强行关闭", "强行关掉", "强行结束",
+               "强行退出", "结束进程", "杀掉", "杀死", "干掉")
+NEGATIONS = ("不要", "不是", "别", "不用", "不想", "不必", "不需要", "无需", "不许", "不能", "先别")
+_NEG_LEAD_RE = re.compile(r"^(?:%s)" % "|".join(sorted(NEGATIONS, key=len, reverse=True)))
+
+# 自我更正标记（voice-ctl CORRECTION_MARKERS + 桌面口语常见变体）
+CORRECTION_MARKERS = (
+    "呸呸呸", "我呸", "呸", "说错了", "我说错了", "说错", "讲错了", "口误",
+    "不对不对", "不对", "重说", "重新说", "当我没说",
+    "改口", "搞错了", "搞错", "错了",
+    "不是这个", "不是那个",
+)
+# 替换引导词：最后一个标记之后就是新指令（「不是打开记事本，改成打开计算器」→ 打开计算器）
+_STEER_REPLACE_RE = re.compile(r"(?:改成|改为|换成|换个|应该是|重来)[，,：:\s]*")
+
+# 光杆否定（改口后没有新指令 / 整句作废）：只中止当前任务 + 清空队列，不把这两个字当新指令执行
+STEER_BARE_NEGATIONS = {
+    "不对", "不对不对", "不是", "不是这个", "不是那个", "错了", "说错", "说错了", "我说错了",
+    "讲错了", "口误", "改口", "搞错", "搞错了", "呸", "呸呸呸", "我呸", "算了", "重来", "重说",
+    "重新说", "当我没说", "不要", "不用", "不用了", "别",
+}
 
 
-def _clean(text):
-    return str(text or "").strip().strip(" ，,。.！!？?：:、~～").lower()
+def _strip(s):
+    return str(s or "").strip(_PUNCT)
 
 
-def is_steer(text):
-    """这句话是不是在改口（Steer）？True=改口（中止当前任务改做新话）；False=普通补充（排队）。"""
-    t = _clean(text)
-    if not t:
-        return False
-    return bool(_STEER_START_RE.search(t) or _STEER_ANY_RE.search(t))
+def _strip_trailing_glue(text, glue=TRAILING_GLUE):
+    """反复剥掉句尾口头禅（「打开计算器吧」→「打开计算器」）；剥空则保留原样。"""
+    s = _strip(text)
+    changed = True
+    while changed and s:
+        changed = False
+        for g in sorted(glue, key=len, reverse=True):
+            if s.endswith(g) and len(s) > len(g):
+                s = _strip(s[:-len(g)])
+                changed = True
+                break
+    return s
 
 
-_STEER_MARK_RE = re.compile(r"(?:改成|改为|换成|换个|重来|应该是)[，,：:\s]*")
+def _clean_tail(t):
+    """去掉句尾口头禅；剥完不足 2 字（「算了」→「算」）则不剥，保留原词。"""
+    s = _strip(t)
+    c = _strip_trailing_glue(s)
+    return c if len(c) >= 2 else s
+
+
+def _starts_command(text):
+    """这段文字像不像一条新命令（voice-ctl `_starts_command`：以开关/强制动词开头）。"""
+    c = _strip(text)
+    return any(c.startswith(v) for v in OPEN_VERBS + CLOSE_VERBS + FORCE_VERBS if len(v) > 1)
+
+
+def detect_correction(text):
+    """自我更正检测（voice-ctl `detect_correction`）：返回 (可用文本, 是否整句作废)。
+
+    - 从最右的更正标记开始：后面还有新指令 → (新指令, False)；标记在句尾且前面有内容 → ("", True)
+    - 标记夹在词中间/后面不成立（「提醒我不对账」）→ 原样返回 (原文, False)
+    - 整句就是标记（「不对」「说错了」「呸」）→ ("", True)
+    """
+    s = _strip(text)
+    if not s:
+        return s, False
+    hits = []
+    for m in CORRECTION_MARKERS:
+        start = 0
+        while True:
+            i = s.find(m, start)
+            if i < 0:
+                break
+            hits.append((i, m))
+            start = i + 1
+    hits.sort(key=lambda x: (x[0], len(x[1])), reverse=True)
+    for i, m in hits:
+        after = _strip(s[i + len(m):])
+        raw_before = s[:i]
+        before = _strip(raw_before)
+        # 看「原始前文」的最后一个字符是不是停顿标点（strip 过会把逗号剥掉，导致永远判不出来）
+        at_clause_start = (not before) or (_CLAUSE_SEP.fullmatch(raw_before[-1]) is not None)
+        if after:
+            if _starts_command(after) or (at_clause_start and len(after) >= 2):
+                return _clean_tail(after), False
+            continue
+        if before:
+            return "", True
+        # 标记在句首、后面也没内容（「不对」）→ 下面按整句就是标记处理
+    if s in CORRECTION_MARKERS or _strip_trailing_glue(s) in CORRECTION_MARKERS:
+        return "", True
+    return s, False
 
 
 def steer_instruction(text):
-    """把改口句收敛成真正要执行的指令：
+    """把改口句收敛成真正要执行的指令；返回 "" 表示「只停不执行」（光杆否定 / 整句作废）。
+
     「不是打开记事本，改成打开计算器」→「打开计算器」；「不对，打开计算器」→「打开计算器」；
-    「不要打开记事本，打开计算器」→「打开计算器」；不含改口结构时原样返回（去首尾标点）。"""
+    「不要打开记事本，打开计算器」→「打开计算器」；「不对」「说错了」「打开记事本，不对」→ ""；
+    非改口句原样返回（去首尾标点）。"""
     raw = str(text or "").strip()
-    t = raw.strip(" ，,。.！!？?：:、~～")
+    t = _strip(raw)
     if not t:
         return ""
-    # 1) 「…改成/换成/改为/应该是 X」→ 取最后一个改口标记之后
-    ms = list(_STEER_MARK_RE.finditer(t))
+    # 1) 替换引导词：取最后一个「改成/改为/换成/换个/应该是/重来」之后
+    ms = list(_STEER_REPLACE_RE.finditer(t))
     if ms:
-        tail = t[ms[-1].end():].strip(" ，,。.！!？?：:、~～")
+        tail = _clean_tail(t[ms[-1].end():])
         if len(tail) >= 2:
             return tail
-    # 2) 句首否定/改口 + 逗号/停顿：「不对，打开计算器」「不是这个，打开计算器」
-    m = re.match(r"^(?:不对|不是(?!吗|不|挺|很|说)[^，,。.！!？?]{0,8}|说错了?|搞错了?|改口|不要(?:这个|打开|做|那个)?|先别)"
-                 r"[，,：:\s]+(.+)$", t)
-    if m:
-        tail = m.group(1).strip(" ，,。.！!？?：:、~～")
-        if len(tail) >= 2:
-            return tail
-    # 2b) 句首否定带长宾语再接逗号：「不要打开记事本，打开计算器」→ 取最后一个逗号后的指令
-    if re.match(r"^(?:不要|别|不是|不对|先别|不用)", t) and ("，" in t or "," in t):
-        tail = re.split(r"[，,]", t)[-1].strip(" ，,。.！!？?：:、~～")
-        if len(tail) >= 2:
-            return tail
-    # 3) 其余原样（去首尾标点）
+        # 「改成」后面没内容 → 继续走更正标记/否定路径
+    # 2) 自我更正标记（voice-ctl 规则）
+    usable, voided = detect_correction(t)
+    if voided:
+        return ""
+    if usable != t:
+        return _strip(usable)
+    # 3) 句首否定（「不要打开记事本，打开计算器」/「不是打开记事本」）
+    if _NEG_LEAD_RE.match(t):
+        segs = [x for x in _CLAUSE_SEP.split(t) if _strip(x)]
+        if len(segs) >= 2:
+            tail = _clean_tail(segs[-1])
+            if len(tail) >= 2 and not _NEG_LEAD_RE.match(tail):
+                return tail
+        return ""   # 整句就是否定 → 只停不执行
     return t
 
 
-# 光杆否定（「不对」「不是」「重来」）：只中止当前任务 + 清空队列，不把这两个字当新指令执行
-STEER_BARE_NEGATIONS = {"不对", "不是", "错了", "说错", "说错了", "搞错", "搞错了",
-                        "改口", "算了", "重来", "重说", "重新说", "不是这个", "不对不对"}
+def is_steer(text):
+    """这句话是不是在改口（Steer）？True=改口（中止当前任务改做新话/只停）；False=普通补充（排队）。"""
+    t = _strip(text)
+    if not t:
+        return False
+    return steer_instruction(t) != t
 
 
 class CommandMailbox:

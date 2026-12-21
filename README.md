@@ -23,6 +23,7 @@
        ──► Harness 编排（harness.py）：每句分段打点「耳朵→闸门→声纹→记忆→执行→播报→落档」
             每轮 [编排] 一行 + 会话 [编排汇总] + JSONL trace；eval_harness.py 离线评测
             播报出口可插拔（--announce console|tts|off）：tts 真说出口（tts_providers.py：edge 在线 / sapi 离线）
+            流式播报（v0.21.0，--tts-stream on）：长播报分句（stream_tts.py，规则借 LiveKit 分句器），首句合成完立刻开播、边播边合成下一句
             播报热停：播报中半开耳朵，喊「停/别说了/闭嘴」短句立刻掐掉播报（--tts-interrupt on|off）
             播报抢话：播报中听到非停词新指令（自动剥掉播报回声）→ 掐播报并转执行（--barge-in on|off）
             眼睛（v0.18.0，--eyes on）：句首「看看我/看看屏幕/用眼睛看一下」→ 按需抓一帧摄像头+屏幕
@@ -75,6 +76,7 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `--planner-model` / `--planner-base-url` / `--planner-key-env`（规划模型切换，接新 AI 只改配置）、`--skydive-cmd`（skydive 适配器命令模板）、
 `--harness on|off`（编排打点，默认 on）、`--announce console|tts|off`（播报出口，默认 console；tts=真说出口）、
 `--tts-provider auto|edge|sapi` / `--tts-voice` / `--tts-rate`（TTS 提供方/音色/语速）、
+`--tts-stream on|off`（流式播报，默认 on：分句逐句合成，首句合成完立刻开播、边播边合成下一句；off=整段合成后一次播放）、
 `--tts-interrupt on|off`（播报热停，默认 on：播报中喊「停」立刻掐掉播报）、
 `--barge-in on|off`（播报抢话，默认 on：播报中说出新指令→掐播报并执行）、`--trace-file`（trace JSONL 路径）、
 `--mailbox on|off`（指令邮箱，默认 on）/ `--mailbox-max N`（最多排几条，默认 5）、
@@ -170,6 +172,33 @@ python eval_harness.py --list
 - 默认仍 `announce = "console"`（只打印不出声），不影响既有安静/测试场景
 
 **实测**（`--fake-busy 1`）：`--announce tts --tts-provider sapi` 全链路 3.9s（合成 0.36s + 播报 ~3.2s）；默认 `auto` 走 edge 播报 5.1s（含联网合成）；本地 ASR 音频链路 `--wav-mic --asr local --announce tts --tts-provider sapi` 全链路通过。
+
+### 流式播报：分句逐句合成，首句先出声（v0.21.0，`--tts-stream` + `stream_tts.py`）
+
+以前 `TtsAnnouncer.say` 是「整段合成 → 整段播放」：长播报要等整段合成完才出声。现在默认流式：
+**先按句切分 → 后台线程逐句合成并预取下一句 → 主线程边收边播**，首句合成完立刻开播，播放第 N 句时第 N+1 句已经在后台合成：
+
+```text
+文本： "第一句话内容足够长一点。第二句话内容也足够长一点。第三句话内容同样足够长。"
+        │ split_sentences（10 字以下合并、46 字以上按逗号切）
+        ▼
+ 后台线程  [合成 第1句] → 放队列 ──► [合成 第2句] → 放队列 ──► [合成 第3句]
+ 主线程                └─► 立刻播放第1句 ─────┘ └─► 播放第2句（与第3句合成重叠）──► 播放第3句
+```
+
+- **分句器 `stream_tts.py`（纯函数，规则借 LiveKit Agents `tokenize/_basic_sent.py`，不自己拍脑袋）**：
+  先保护缩写（Dr./Mr.）、域名（.com）、小数点/版本号（1.25、v2.3.4）、英文连点（...）不被误切；
+  句末标点 `[.!?。！？…]`（连带闭合引号/括号）与换行作切点；**短于 10 字的相邻句合并**、尾巴过短并回上一句；
+  **超过 46 字**的长句在逗号/顿号/分号/冒号/空白处切块（**括号内不切**），找不到才硬切；中文直接拼、英文单词间补空格
+- **流水线**：`TtsAnnouncer(stream=True)` 启动后台 `fftts-synth` 线程顺序合成（句级 LRU 缓存 ≤24 条，命中 0 耗时），
+  每句合成完即入队，主线程取到就播；某句全部提供方失败只跳过该句（`[TTS] 播报失败` 每次只打一次），全失败仍仅文字兜底
+- **热停/抢话照样立刻掐断**：每轮播报独立停止事件，`stop()` 置位后当前句分块播放立刻退出、`say` 不等仍在跑的慢合成、
+  未播的句子全部丢弃（`interrupted=True`、无回声尾巴、耳朵立刻恢复）——多句播报不会把「停」卡在合成后面
+- **开关**：`--tts-stream on|off`（默认 **on**）+ `bridge.toml: tts_stream = "on"`；`off` 或 `stream=False` 回退整段合成播放；
+  横幅 `[TTS]` 行显示「流式逐句（首句合成完立刻开播、边播边合成下一句）」/「整段合成后播放（流式关闭）」
+- **实测效果**（假提供方单测）：3 句文本里第 2 句合成 0.40s 时，第 1 句在 0.02s 即开播、总耗时 0.46s（不再等 0.40s 串行叠加）；
+  播第 1 句时喊停 → 0.05s 返回、只播 1 句
+- `test_tts_stream.py` **42/42**（分句/流水线/首句先播/热停/缓存/单句/off/失败降级/配置/横幅/接线）；既有 `test_tts_announcer.py` 41/41、`test_tts_interrupt.py` 55/55
 
 ### 播报热停：播报中喊「停」立刻掐掉（v0.15.0，`--tts-interrupt`）
 
@@ -284,11 +313,16 @@ python voice_bridge.py --watch on --eyes on   # 监测 + 按需观察（「看�
 ```
 
 - **Queue 排队**：执行中听到的新指令（先过声纹门，非主人丢弃）入 FIFO 队列（默认最多 5 条，`--mailbox-max`）；当前任务结束后自动接力执行队首，并打印 `[邮箱] 接着执行刚才排队的指令：…`；口述「记住…」同样走邮箱排队
-- **Steer 改口**：句子含「不对/不是/错了/说错/改成/改为/换成/换个/应该是…」→ 判改口：先中止当前任务（并清空旧队列）再把新话排最前执行；提取新指令（「把音量改成 30」→「把音量改成 30」，句首否定「不要打开记事本，打开计算器」→「打开计算器」）；光杆否定（只说「不对」「算了」「重来」）只中止当前任务、不做新事
+- **Steer 改口**（v0.21.0 起判定词表/规则借开源项目 **voice-ctl** `voice_ctl/lexicon.py`，不再手写正则枚举）：
+  更正标记（不对/不对不对/说错了/说错/口误/呸/重说/当我没说/不是这个/搞错/错了…）从最右标记起套两条规则——
+  标记后面还跟着新指令（标记在句首/停顿后，或后面以开关动词开头）→ 取后半句当新指令（「打开百度，不对，打开淘宝」→「打开淘宝」、
+  「打开百度不对打开淘宝」→「打开淘宝」）；标记在句尾或整句只有标记（「打开记事本，不对」「呸」「不对」）→ 整句作废只停不执行；
+  标记夹在词中不误伤（「提醒我不对账」不算改口）；另有替换引导词「改成/改为/换成/换个/应该是/重来」取其后内容，
+  句首否定（不要/不是/别/先别/不用…）有停顿取后段当新指令（「不要打开记事本，打开计算器」→「打开计算器」）、无停顿则只停
 - **Cancel 停止**：停词照旧即时刹车，同时清空邮箱（停止就是全停）；`[继续听...]` 提示仅在邮箱为空时打印
 - **接力轮声纹跳过**：邮箱里的指令在入队时已过声纹门，接力执行时不再重复判定（trace 声纹段 `skip / 邮箱跳过（排队时已判定）`）
 - **开关**：`--mailbox on|off`（默认 **on**）+ `--mailbox-max` + `bridge.toml: mailbox / mailbox_max`；`off` 恢复旧行为（执行中非停词丢弃 `[过滤]`）
-- `test_command_mailbox.py` **56/56**（改口判定/提取、队列边界、入队打印/插队/满员、停止清空、`Bridge.run()` 假通道端到端：排队接力 / 改口中止 / 停止清空 / off 旧行为）
+- `test_command_mailbox.py` **70/70**（改口判定/提取含 voice-ctl 规则：句中改口/无停顿改口/句尾作废/光杆否定/不误伤「提醒我不对账」；队列边界、入队打印/插队/满员、停止清空、`Bridge.run()` 假通道端到端：排队接力 / 改口中止 / 停止清空 / off 旧行为）
 
 ### 记忆写入蒸馏：先蒸馏再记忆（v0.20.0，`mem_distill.py` + `--mem-distill on`）
 
@@ -373,6 +407,7 @@ announce = "console"       # 播报出口（console=打印 [播报] … | tts=�
 tts_provider = "auto"      # TTS 提供方：auto=edge 在线→sapi 离线降级 | edge | sapi
 # tts_voice = "zh-CN-XiaoxiaoNeural"  # 音色（edge 名称；sapi 描述子串如 Huihui）
 # tts_rate = "+0%"         # 语速（如 "+10%" / "-5%"）
+tts_stream = "on"          # 流式播报：分句逐句合成，首句先出声、边播边合成下一句（off=整段合成后一次播放）
 tts_interrupt = "on"       # 播报热停：播报中喊「停/别说了/闭嘴」立刻掐播报（off=播报期全静音）
 barge_in = "on"            # 播报抢话：播报中说出新指令→掐播报并转执行（off=只保留热停）
 mailbox = "on"             # 指令邮箱：执行中说的话排队接力 / 改口中止 / 「停」清空（off=旧过滤）
@@ -437,6 +472,7 @@ python vp_gate.py test x.wav           # 测一段音频的相似度
 - [x] 眼睛二期：持续在场状态机 + 环境画面注入（v0.19.0，add-eyes-presence-watch）：`eyes_watch.py`（`PresenceMachine` away↔present / `PresenceWatcher` 后台本地采样 / `AmbientContext` `[当前环境]` ≤400 字 / `watch_cli`）、`eyes.py watch`、`--watch`/`--watch-interval`/`--watch-leave-sec`/`--watch-arrive-frames`/`--eyes-context`、`[当前环境]` 注入 planner（不改记忆入参）
 - [x] 指令邮箱（v0.20.0，add-command-mailbox）：`command_mailbox.py`（Queue 排队 / Steer 改口 / Cancel 清空）+ `_mailbox_accept` / `_kick_mailbox` 接线、`--mailbox on|off`、`--mailbox-max`、接力轮声纹跳过、停止清空
 - [x] 记忆写入蒸馏（v0.20.0，add-memory-distill）：`mem_distill.py`（JSONL 队列 → 满批/会话结束 LLM 蒸馏 L1/L2 + 1 条 L3 摘要 → 去重写 LMR）、`prune-l3` 旧流水备份后软删、`--mem-distill`/`--distill-batch`/`--distill-queue`
+- [x] 流式播报（v0.21.0，add-streaming-tts）：`stream_tts.py` 分句器（借 LiveKit `_basic_sent.py` 规则：缩写/域名/小数点保护、短句合并、超长弱标点切块、括号保护）+ `TtsAnnouncer` 后台逐句合成预取、主线程边收边播、热停立刻掐断、句级缓存、`--tts-stream on|off`；`command_mailbox` 改口判定换 voice-ctl 规则
 - [ ] 记忆自动同步（2026-12-21 正式立项 `add-memory-auto-sync`，活跃提案 0/14 待排期）：`mem_sync.py` 定期调度层（默认 off 只报告 / add-only 仅自动新增；锁 + 审计 + 计划任务；实时 Phase C 另开）
 
 ## License

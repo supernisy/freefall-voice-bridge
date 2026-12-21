@@ -20,11 +20,14 @@
 import json
 import math
 import os
+import queue
 import re
 import threading
 import time
 from collections import Counter, OrderedDict
 from difflib import SequenceMatcher
+
+from stream_tts import split_sentences
 
 STAGES = ("ear", "gate", "voiceprint", "memory", "hand", "broadcast", "persist")
 STAGE_LABELS = {
@@ -311,14 +314,17 @@ class TtsAnnouncer:
     - voice / rate: 透传提供方（rate 形如 "+10%"）
     - audible=True：语音层据此在播报期间与尾部静默耳朵（防听到自己）
     - 失败自动降级下一个提供方；全失败则退回纯文字 `[播报]`，绝不抛异常
-    - 成功合成结果按文本 LRU 缓存（≤24 条），重复播报不再联网/合成
+    - 成功合成结果按句 LRU 缓存（≤24 条），重复播报不再联网/合成
+    - 流式播报（add-streaming-tts，stream=True 默认）：先按 stream_tts.split_sentences 分句，
+      后台线程顺序合成并预取下一句，主线程播当前句——首句合成完立刻出声，不等整段；
+      热停/抢话立刻掐断当前句并丢弃未播句；stream=False 回退整段合成后一次播放
     """
     name = "tts"
     audible = True
     CACHE_MAX = 24
 
     def __init__(self, provider=None, voice=None, rate=None, player=None, echo=True,
-                 echo_fn=None, tail_sec=ECHO_TAIL_SEC):
+                 echo_fn=None, tail_sec=ECHO_TAIL_SEC, stream=True):
         self.provider_name = str(provider or "auto").strip().lower() or "auto"
         self.voice = voice or None
         self.rate = rate or None
@@ -326,12 +332,16 @@ class TtsAnnouncer:
         self._echo = echo_fn or (lambda s: print(s, flush=True))
         self._player = player
         self.tail_sec = float(tail_sec)
+        self.stream = bool(stream)
         self._chain = None
         self._cache = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self._gen = 0                      # 播报轮次号（旧轮收尾不覆盖新轮状态）
         self._warned = False
         self.last_provider = ""
         self.last_synth_ms = 0.0
         self.last_play_ms = 0.0
+        self.last_sentences = 0            # 最近一次 say 分了几句
         self.last_error = ""
         self.speaking = False
         self.speak_until = 0.0
@@ -394,7 +404,39 @@ class TtsAnnouncer:
         import tts_providers as tp
         return tp.play_clip(samples, sr, ev)
 
+    def _synth_sentence(self, sentence, chain):
+        """合成单句 → (clip|None, errs, synth_ms)；LRU 缓存命中直接返回 0 耗时（缓存读写加锁，可在线程里调）。"""
+        key = (sentence, self.voice, self.rate)
+        with self._cache_lock:
+            clip = self._cache.get(key)
+            if clip is not None:
+                self._cache.move_to_end(key)
+                return clip, [], 0.0
+        synth_ms = 0.0
+        errs = []
+        for prov in chain:
+            t0 = time.perf_counter()
+            try:
+                samples, sr = prov.synthesize(sentence, voice=self.voice, rate=self.rate)
+                synth_ms += (time.perf_counter() - t0) * 1000.0
+                if samples is None or len(samples) == 0:
+                    raise RuntimeError("合成结果为空")
+                clip = (samples, int(sr), getattr(prov, "name", "?"))
+                with self._cache_lock:
+                    self._cache[key] = clip
+                    while len(self._cache) > self.CACHE_MAX:
+                        self._cache.popitem(last=False)
+                return clip, [], synth_ms
+            except Exception as e:
+                synth_ms += (time.perf_counter() - t0) * 1000.0
+                errs.append(f"{getattr(prov, 'name', '?')}: {type(e).__name__}: {e}")
+        return None, errs, synth_ms
+
     def say(self, text):
+        """播报一句（流式：分句 → 后台线程逐句合成/预取 → 主线程边收边播）。
+
+        首句合成完立刻播放，播第 N 句时后台已合成第 N+1 句；`stream=False` 或整段只有一句时
+        等价于旧的整段合成播放。热停/抢话（stop）立刻掐断当前句并丢弃未播句。返回截断后的文本。"""
         msg = _short(text, MSG_MAX)
         if not msg:
             return ""
@@ -409,63 +451,78 @@ class TtsAnnouncer:
                 self._warned = True
                 print(f"  [TTS] 不可用（{self.last_error or '无可用提供方'}）→ 仅文字播报", flush=True)
             return msg
+        sents = split_sentences(msg) if self.stream else [msg]
+        if not sents:
+            sents = [msg]
+        self._gen += 1
+        my_gen = self._gen
         self.interrupted = False
-        self._stop_ev.clear()
-        self.speaking = True   # 合成期 + 播放期都算「在播」：期间热停可掐（合成完若已喊停则不播）
-        touched = False        # 尝试过播放（成功或被设备拒）→ 保留播后回声尾巴
-        try:
-            key = (msg, self.voice, self.rate)
-            clip = self._cache.get(key)
-            synth_ms = 0.0
-            errs = []
-            if clip is not None:
-                self._cache.move_to_end(key)
-            else:
-                for prov in chain:
-                    t0 = time.perf_counter()
-                    try:
-                        samples, sr = prov.synthesize(msg, voice=self.voice, rate=self.rate)
-                        synth_ms += (time.perf_counter() - t0) * 1000.0
-                        if samples is None or len(samples) == 0:
-                            raise RuntimeError("合成结果为空")
-                        clip = (samples, int(sr), getattr(prov, "name", "?"))
-                        self._cache[key] = clip
-                        while len(self._cache) > self.CACHE_MAX:
-                            self._cache.popitem(last=False)
-                        errs = []
-                        break
-                    except Exception as e:
-                        synth_ms += (time.perf_counter() - t0) * 1000.0
-                        errs.append(f"{getattr(prov, 'name', '?')}: {type(e).__name__}: {e}")
-            if clip is None:
-                self.last_error = "; ".join(errs)[:200]
-                self.last_synth_ms = synth_ms
-                print(f"  [TTS] 播报失败（{self.last_error}）→ 仅文字播报", flush=True)
-                return msg
-            samples, sr, pname = clip
-            self.last_provider = pname
-            self.last_synth_ms = synth_ms
-            if self._stop_ev.is_set():
-                # 合成期间就被热停了：不再出声，直接结束本轮播报
-                self.interrupted = True
-                self.last_play_ms = 0.0
-                return msg
-            touched = True
+        ev = threading.Event()          # 本轮热停事件（每轮独立，旧轮残留不影响新轮）
+        self._stop_ev = ev
+        self.speaking = True            # 合成期 + 播放期都算「在播」：期间热停可掐
+        self.last_synth_ms = 0.0
+        self.last_play_ms = 0.0
+        self.last_sentences = len(sents)
+        touched = False                 # 尝试过播放（成功或被设备拒）→ 保留播后回声尾巴
+        q = queue.Queue()
+
+        def _worker():
             try:
-                t0 = time.perf_counter()
-                self._play(samples, sr)
-                self.last_play_ms = (time.perf_counter() - t0) * 1000.0
-                self.last_error = ""
-            except Exception as e:
-                self.last_error = f"播放失败: {type(e).__name__}: {e}"
-                print(f"  [TTS] {self.last_error} → 仅文字播报", flush=True)
+                for idx, s in enumerate(sents):
+                    if ev.is_set():
+                        break
+                    clip, errs, sms = self._synth_sentence(s, chain)
+                    q.put((idx, s, clip, errs, sms))
+            finally:
+                q.put(None)
+
+        th = threading.Thread(target=_worker, name="fftts-synth", daemon=True)
+        th.start()
+        fail_printed = False
+        try:
+            while True:
+                try:
+                    item = q.get(timeout=0.05)
+                except queue.Empty:
+                    if ev.is_set() or not th.is_alive():
+                        break
+                    continue
+                if item is None:
+                    break
+                _idx, _sent, clip, errs, sms = item
+                self.last_synth_ms += sms
+                if ev.is_set():
+                    self.interrupted = True
+                    break
+                if clip is None:
+                    self.last_error = "; ".join(errs)[:200]
+                    if not fail_printed:
+                        fail_printed = True
+                        print(f"  [TTS] 播报失败（{self.last_error}）→ 仅文字播报", flush=True)
+                    continue
+                samples, sr, pname = clip
+                self.last_provider = pname
+                touched = True
+                try:
+                    t0 = time.perf_counter()
+                    self._play(samples, sr)
+                    self.last_play_ms += (time.perf_counter() - t0) * 1000.0
+                    self.last_error = ""
+                except Exception as e:
+                    self.last_error = f"播放失败: {type(e).__name__}: {e}"
+                    print(f"  [TTS] {self.last_error} → 仅文字播报", flush=True)
+                if ev.is_set():
+                    self.interrupted = True
+                    break
             return msg
         finally:
-            self.speaking = False
-            if self.interrupted:
-                self.speak_until = 0.0        # 已掐断：没有尾巴，耳朵立刻恢复
-            elif touched:
-                self.speak_until = time.time() + self.tail_sec
+            ev.set()           # 通知预取线程收工（正常播完/被打断都收尾）
+            if self._gen == my_gen:   # 已有新一轮播报接管 → 不动它的状态
+                self.speaking = False
+                if self.interrupted:
+                    self.speak_until = 0.0        # 已掐断：没有尾巴，耳朵立刻恢复
+                elif touched:
+                    self.speak_until = time.time() + self.tail_sec
 
 
 ANNOUNCERS = {"console": ConsoleAnnouncer(), "off": OffAnnouncer()}

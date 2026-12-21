@@ -1,6 +1,6 @@
 """
 direct voice control bridge — 对着麦克风说话，直接驱动 freefall 执行。
-版本 0.20.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
+版本 0.21.0（见 CHANGELOG.md），规格基线见 openspec/specs/。
 
 输入层细分（split-input-layer）：耳朵 = 可插拔 ASR 通道（asr_providers.py）
   - dashscope（默认）：Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
@@ -381,7 +381,8 @@ class Bridge:
                     "tts",
                     provider=getattr(a, "tts_provider", None) or DEFAULT_TTS_PROVIDER,
                     voice=getattr(a, "tts_voice", None) or None,
-                    rate=getattr(a, "tts_rate", None) or None)
+                    rate=getattr(a, "tts_rate", None) or None,
+                    stream=str(getattr(a, "tts_stream", "on") or "on").strip().lower() != "off")
             else:
                 self.announcer = get_announcer(an_name)
         except Exception:
@@ -1429,7 +1430,10 @@ class Bridge:
                     intr += "、说新指令可抢话执行" if self._barge_in_on() else "（抢话关闭）"
                 else:
                     intr = "热停关闭"
-                print(f"[TTS] 播报出口=tts 提供方={desc}；播报期间耳朵静默防回声、{intr}（--announce off 关闭）", flush=True)
+                smode = "流式逐句（首句合成完立刻开播、边播边合成下一句）" if getattr(ann, "stream", False) \
+                    else "整段合成后播放（流式关闭）"
+                print(f"[TTS] 播报出口=tts 提供方={desc}；{smode}；播报期间耳朵静默防回声、{intr}（--announce off 关闭）",
+                      flush=True)
         except Exception:
             pass
         if getattr(self.args, "eyes", "off") == "on":
@@ -1996,6 +2000,11 @@ def apply_settings(args, cfg):
     if getattr(args, "tts_rate", None) is None:
         args.tts_rate = cfg.get("tts_rate") or None
     args.tts_rate = normalize_rate(args.tts_rate)
+    # 流式播报（add-streaming-tts）：on|off（默认 on）；分句逐句合成、边播边合成下一句
+    ts = getattr(args, "tts_stream", None)
+    if ts is None:
+        ts = cfg.get("tts_stream", "on")
+    args.tts_stream = "off" if str(ts).strip().lower() in ("off", "false", "0", "no", "关") else "on"
     # 播报热停（add-tts-hotstop）：on|off（默认 on）；播报中喊「停/别说了」立刻掐播报
     ti = getattr(args, "tts_interrupt", None)
     if ti is None:
@@ -2088,6 +2097,7 @@ def apply_settings(args, cfg):
             "planner_key_env": PLANNER_KEY_ENV, "skydive_cmd": args.skydive_cmd,
             "harness": args.harness, "announce": args.announce, "trace_file": args.trace_file,
             "tts_provider": args.tts_provider, "tts_voice": args.tts_voice, "tts_rate": args.tts_rate,
+            "tts_stream": args.tts_stream,
             "tts_interrupt": args.tts_interrupt, "barge_in": args.barge_in,
             "eyes": args.eyes, "eyes_camera": args.eyes_camera,
             "watch": args.watch, "watch_interval": args.watch_interval,
@@ -2168,6 +2178,9 @@ def main():
                     help="TTS 音色(默认按提供方：edge=zh-CN-XiaoxiaoNeural；sapi 匹配描述子串如 Huihui/Zira)")
     ap.add_argument("--tts-rate", default=None,
                     help="TTS 语速(如 +10%% / -5%%，默认 0%%)")
+    ap.add_argument("--tts-stream", choices=("on", "off"), default=None,
+                    help="流式播报(默认 bridge.toml 或 on)：长文本按句切分，首句合成完立刻开播、边播边合成下一句；"
+                         "off=整段合成后一次播放")
     ap.add_argument("--tts-interrupt", choices=("on", "off"), default=None,
                     help="播报热停(默认 bridge.toml 或 on)：播报时喊「停/别说了/闭嘴」立刻掐掉播报；off 关闭")
     ap.add_argument("--barge-in", choices=("on", "off"), default=None,
@@ -2214,7 +2227,9 @@ def main():
         print("[提示] 未设 TOKEN_PLAN_API_KEY：本地 ASR 可用，但 freefall 规划执行需要 key", flush=True)
     log_path = None if args.no_log else setup_logging(args.log_dir)
     if log_path:
-        ann_disp = args.announce + (f"(tts={eff['tts_provider']})" if args.announce == "tts" else "")
+        ann_disp = args.announce + (
+            f"(tts={eff['tts_provider']},stream={eff.get('tts_stream', 'on')})"
+            if args.announce == "tts" else "")
         print(f"[日志] 本次会话全量落盘: {log_path}", flush=True)
         print(f"[配置] 来源={'bridge.toml' if cfg_path else '默认(无 bridge.toml)'} | "
               f"唤醒词={'/'.join(eff['wake']) or '关'}({eff['wake_src']}) "

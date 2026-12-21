@@ -151,10 +151,12 @@ with contextlib.redirect_stdout(io.StringIO()):
     ann.say("任务完成（耗时 1.0s）")
 chk(GoodProv.calls == 1 and len(pl.calls) == 2 and ann.last_synth_ms == 0.0,
     "同文本第二次走缓存（不重复合成，仍播放）")
-# 不同文本 → 重新合成；文本截断
+# 不同文本 → 重新合成；文本截断；流式按句拆（120 字无标点按上限切多句）
+calls_before = GoodProv.calls
 with contextlib.redirect_stdout(io.StringIO()):
     long_said = ann.say("长" * 300)
-chk(GoodProv.calls == 2 and len(long_said) == hx.MSG_MAX, "新文本重新合成且 ≤120 截断")
+chk(GoodProv.calls > calls_before and len(long_said) == hx.MSG_MAX and ann.last_sentences >= 2,
+    "新文本重新合成（流式按句）且 ≤120 截断")
 # 全失败 → 纯文字兜底
 pl2 = PlayRec()
 ann2 = hx.TtsAnnouncer(provider="whatever", player=pl2, echo=False)

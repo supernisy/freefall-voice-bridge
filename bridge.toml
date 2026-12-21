@@ -83,6 +83,9 @@ tts_provider = "auto"
 # tts_voice = "zh-CN-XiaoxiaoNeural"
 # 语速（如 "+10%" / "-5%"，默认 +0%；edge 直接生效，sapi 换算 -10..10 档）
 # tts_rate = "+0%"
+# 流式播报（add-streaming-tts，v0.21.0）：长播报按句切分（stream_tts.py），首句合成完立刻开播，
+#   播放第 N 句时后台预取合成第 N+1 句（热停/抢话照样立刻掐断）；off = 整段合成后一次播放
+tts_stream = "on"
 # 播报热停（add-tts-hotstop）：播报期间半开耳朵，喊「停/别说了/闭嘴」短句立刻掐掉播报（约 0.1-0.25s 生效）；
 #   自动过滤自己播报的回声，不会把自己掐了；off = 播报期间完全静音耳朵（只能听完）
 tts_interrupt = "on"

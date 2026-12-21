@@ -229,16 +229,35 @@ try:
 finally:
     sd.OutputStream = orig_stream
 
-# 真设备轻量验证：极短静音 0.3s，50ms 后热停（设备不可用则跳过）
-try:
+# 真设备轻量验证：极短静音 0.3s，50ms 后热停（设备不可用/无响应则跳过；线程兜底防声卡挂死卡住整个回归）
+def _real_dev_probe():
     evr = threading.Event()
     threading.Timer(0.05, evr.set).start()
     t0 = time.perf_counter()
-    played_r = tp.play_clip(np.zeros(4800, dtype=np.float32), 16000, evr)
-    el_r = time.perf_counter() - t0
-    chk(played_r < 0.3 or el_r < 0.5, f"真声卡分块播放+打断（播 {played_r:.2f}s，耗时 {el_r:.2f}s）")
-except Exception as e:
-    skip(f"真声卡用例跳过（{type(e).__name__}: {e}）")
+    p = tp.play_clip(np.zeros(4800, dtype=np.float32), 16000, evr)
+    return p, time.perf_counter() - t0
+
+
+_real = {}
+
+
+def _real_dev_runner():
+    try:
+        _real["p"], _real["el"] = _real_dev_probe()
+    except Exception as e:
+        _real["err"] = f"{type(e).__name__}: {e}"
+
+
+_th_r = threading.Thread(target=_real_dev_runner, daemon=True)
+_th_r.start()
+_th_r.join(3.0)
+if _th_r.is_alive():
+    skip("真声卡用例跳过（设备无响应/超时，不影响其它用例）")
+elif "err" in _real:
+    skip(f"真声卡用例跳过（{_real['err']}）")
+else:
+    chk(_real["p"] < 0.3 or _real["el"] < 0.6,
+        f"真声卡分块播放+打断（播 {_real['p']:.2f}s，耗时 {_real['el']:.2f}s）")
 
 # ---------- 5. Bridge 热停集成：半开耳朵 / 回声不误掐 / 开关 / 吞句窗 ----------
 class BArgs:

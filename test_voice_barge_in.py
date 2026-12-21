@@ -244,6 +244,7 @@ orig_vp_check = vb.vp_check
 vb.vp_check = lambda *a, **k: calls_vp.append(1) or (True, 0.9, "stub")
 try:
     bp_vp = vb.Bridge(BArgs())
+    bp_vp.announcer = hx.get_announcer("console")  # 本用例只测抢话轮次声纹，不依赖真实声卡播放
     bp_vp.args.vp = True
     bp_vp.execute = lambda text: 0
     bp_vp.workmem = None

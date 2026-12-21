@@ -46,6 +46,34 @@ chk(mbx.steer_instruction("把音量调大") == "把音量调大", "非改口句
 chk("不对" in mbx.STEER_BARE_NEGATIONS and "重来" in mbx.STEER_BARE_NEGATIONS,
     "光杆否定词表含 不对/重来")
 
+# 1b. 借自 voice-ctl 的更正规则（CORRECTION_MARKERS + detect_correction 两条规则）
+chk(mbx.steer_instruction("打开百度，不对，打开淘宝") == "打开淘宝",
+    "句中改口：「打开百度，不对，打开淘宝」→ 打开淘宝")
+chk(mbx.steer_instruction("打开百度不对打开淘宝") == "打开淘宝",
+    "无停顿改口（后面以开关动词开头）→ 打开淘宝")
+chk(mbx.steer_instruction("打开百度网盘，呸") == "" and mbx.is_steer("打开百度网盘，呸") is True,
+    "句尾「呸」→ 整句作废（只停不执行）")
+chk(mbx.steer_instruction("呸") == "" and mbx.is_steer("呸") is True, "光杆「呸」→ 只停")
+chk(mbx.steer_instruction("打开记事本，不对") == "", "句尾「不对」→ 整句作废")
+chk(mbx.is_steer("提醒我不对账") is False and mbx.steer_instruction("提醒我不对账") == "提醒我不对账",
+    "「不对」夹在词中（提醒我不对账）不误判")
+chk(mbx.is_steer("不太对劲") is False, "「不太对劲」不误判改口")
+chk(mbx.steer_instruction("说错了，打开计算器") == "打开计算器", "「说错了，」之后为新指令")
+chk(mbx.steer_instruction("不是这个，打开计算器") == "打开计算器", "「不是这个，」之后为新指令")
+chk(mbx.steer_instruction("不是打开记事本") == "" and mbx.is_steer("不是打开记事本") is True,
+    "句首否定且没有新指令 → 只停")
+chk(mbx.steer_instruction("先别打开记事本，把音量调大") == "把音量调大",
+    "句首否定+停顿 → 取后段当新指令")
+chk(mbx.steer_instruction("打开记事本，不对，算了") == "算了",
+    "「不对，算了」→ 提取 算了（调用方按光杆否定只停）")
+chk("呸" in mbx.CORRECTION_MARKERS and "口误" in mbx.CORRECTION_MARKERS
+    and "当我没说" in mbx.CORRECTION_MARKERS and "说错了" in mbx.CORRECTION_MARKERS,
+    "更正标记词表含 voice-ctl 的 呸/口误/当我没说/说错了 等")
+chk(mbx.detect_correction("把音量调大") == ("把音量调大", False)
+    and mbx.detect_correction("不对，打开计算器") == ("打开计算器", False)
+    and mbx.detect_correction("不对") == ("", True),
+    "detect_correction 返回 (可用文本, 是否作废)")
+
 # ---------- 2. CommandMailbox 队列 ----------
 mb = mbx.CommandMailbox(maxlen=2)
 chk(len(mb) == 0 and mb.pop() is None, "空队列 pop → None")
