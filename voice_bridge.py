@@ -78,6 +78,7 @@ import fast_cmd  # 短指令快路径（add-fast-command-path）：5 类确定�
 import mouth  # 嘴巴生成层（add-mouth-token-stream）：任务结果 LLM 流式生成口语回应 + 增量分句
 import echo_guard as echo_guard_mod  # 人机同说区分 / 防自循环回声防火墙（add-echo-guard）
 import realtime_chat as rtc_mod  # 原生实时语音对话（add-realtime-chat）：qwen-audio 端到端语音会话，多轮连续聊
+import echo_cancel as aec_mod  # 本地 AEC 回声消除 + 双讲打断（add-realtime-aec）：电脑说话时也能开口打断
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREEFFALL_DIR = os.path.join(HERE, "src-freefall")
@@ -1775,9 +1776,15 @@ class Bridge:
         model = getattr(self.args, "chat_model", None) or rtc_mod.DEFAULT_MODEL
         voice = getattr(self.args, "chat_voice", None) or rtc_mod.DEFAULT_VOICE
         mute = bool(getattr(self.args, "chat_mute", False))
+        aec_on = (not mute) and (not getattr(self.args, "wav", None)) \
+            and str(getattr(self.args, "chat_aec", "on") or "on").lower() != "off"
         print(f"\n[对话] 原生实时语音：{rtc_mod.describe_chat(model, voice)}", flush=True)
-        print("[对话·防回声] 半双工静音门：模型回答中 / 喇叭还在播 / 播后 0.25s 尾巴内不推麦克风，"
-              "电脑自己的声音不会被当成主人（--chat realtime）", flush=True)
+        if aec_on:
+            print("[对话·防回声] 本地 AEC 全双工：电脑说话(喇叭出声)时也能开口打断——NLMS 回声消除 + 双讲判定，"
+                  "命中即停播/取消这轮回答/转听主人（--chat-aec off 退回半双工）", flush=True)
+        else:
+            print("[对话·防回声] 半双工静音门：模型回答中 / 喇叭还在播 / 播后 0.25s 尾巴内不推麦克风，"
+                  "电脑自己的声音不会被当成主人（--chat realtime）", flush=True)
         print("[对话·多轮] 直接开口即可连续聊，不用喊唤醒词；操作电脑交给 desktop_task → 本机任务链；"
               "Ctrl+C 退出", flush=True)
         if not hasattr(self, "_chat_orig_announce"):
@@ -1792,8 +1799,9 @@ class Bridge:
             or os.environ.get(rtc_mod.KEY_ENV, "")
         chat = rtc_mod.RealtimeChat(key=key, model=model, voice=voice,
                                     tools=[rtc_mod.DESKTOP_TOOL] if not getattr(self.args, "chat_no_tools", False) else None)
+        aec = aec_mod.BargeInAec() if aec_on else None
         speaker = rtc_mod.PcmSpeaker(write=(lambda arr, rate: None) if mute else None)
-        host = rtc_mod.RealtimeChatHost(chat, speaker=speaker, on_task=self._chat_on_task)
+        host = rtc_mod.RealtimeChatHost(chat, speaker=speaker, on_task=self._chat_on_task, aec=aec)
         self._chat_host = host
         loop = asyncio.get_running_loop()
 
@@ -1842,7 +1850,8 @@ class Bridge:
             st = host.stats
             print(f"\n[对话小结] 轮次 {st['turns']} · 主人话 {st['user_texts']} 句 · 回复 {st['reply_texts']} 句 · "
                   f"语音 {round(st['audio_bytes'] / (rtc_mod.RATE_OUT * 2), 2)}s · 工具调用 {st['task_calls']} 次"
-                  f" · 半双工挡掉麦克风帧 {st['dropped_frames']} · 错误 {st['errors']}", flush=True)
+                  f" · 打断 {st.get('barge_ins', 0)} 次(AEC 监听 {st.get('aec_frames', 0)} 帧)"
+                  f" · 挡掉麦克风帧 {st['dropped_frames']} · 错误 {st['errors']}", flush=True)
 
     def _vp_unit(self):
         """声纹分数单位：v3 AS-Norm 档为 z，余弦档为 sim（只影响日志/trace 标注）。"""
@@ -2361,6 +2370,11 @@ def apply_settings(args, cfg):
     args.chat = chv if chv in ("off", "realtime") else "off"
     args.chat_model = str(getattr(args, "chat_model", None) or cfg.get("chat_model") or rtc_mod.DEFAULT_MODEL).strip()
     args.chat_voice = str(getattr(args, "chat_voice", None) or cfg.get("chat_voice") or rtc_mod.DEFAULT_VOICE).strip()
+    aecv = getattr(args, "chat_aec", None)
+    if aecv is None:
+        aecv = cfg.get("chat_aec", "on")
+    aecv = str(aecv or "on").strip().lower()
+    args.chat_aec = aecv if aecv in ("on", "off") else "on"
     # 输入层 ASR 通道（split-input-layer）：dashscope 云端实时（默认）| local 本地 SenseVoice 离线
     av = getattr(args, "asr", None)
     if av is None:
@@ -2547,6 +2561,7 @@ def apply_settings(args, cfg):
             "chat": getattr(args, "chat", "off"),
             "chat_model": getattr(args, "chat_model", rtc_mod.DEFAULT_MODEL),
             "chat_voice": getattr(args, "chat_voice", rtc_mod.DEFAULT_VOICE),
+            "chat_aec": getattr(args, "chat_aec", "on"),
             "mem_distill": args.mem_distill, "distill_batch": args.distill_batch,
             "distill_queue": args.distill_queue}
 
@@ -2565,6 +2580,10 @@ def main():
                     help="实时对话模型(默认 bridge.toml chat_model 或 qwen-audio-3.0-realtime-plus)")
     ap.add_argument("--chat-voice", default=None,
                     help="实时对话音色(默认 bridge.toml chat_voice 或 longanqian；3.0 另有 longanlingxin/longanlingxi/longanxiaoxin/longanlufeng)")
+    ap.add_argument("--chat-aec", choices=("on", "off"), default=None,
+                    help="实时对话本地 AEC 全双工打断(默认 bridge.toml chat_aec 或 on)：电脑说话(喇叭出声)时也能"
+                         "开口插话——NLMS 回声消除 + 双讲判定命中即停播/取消这轮回答/转听主人；"
+                         "off=退回原半双工静音门；--wav 离线回放与 --chat-mute 自动关闭")
     ap.add_argument("--chat-mute", action="store_true",
                     help="实时对话不播放模型语音（只看转写/统计，集成测试用）")
     ap.add_argument("--chat-no-tools", action="store_true",

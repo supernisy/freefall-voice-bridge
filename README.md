@@ -29,7 +29,7 @@
                   → TtsAnnouncer.say_stream 边收句边合成边播；失败/无 key 回退固定文案（来源句级流式 + 合成流式两层）
             音色目录（v0.26.0，--tts-voice 云希）：tts_voices.py 内置 16 个中文音色（edge 14 / sapi 2），中文名/别名不区分大小写选音色；--list-voices 查表、voice_audition.py 生成试听页
             人机同说区分（v0.27.0，echo_guard.py）：拼音级回声防火墙——电脑刚说过的话被麦克风听回来 → 整句丢弃（防自循环），双讲只剥回声留人话（抢话/热停不被回声盖掉）
-            实时语音对话（v0.28.0，--chat realtime）：realtime_chat.py 直连 qwen-audio-3.0-realtime-plus（语音进/语音出、server_vad、原生多轮、function call）；EchoGate 半双工门防自回声；操作电脑→desktop_task 交现有任务链
+            实时语音对话（v0.28.0，--chat realtime）：realtime_chat.py 直连 qwen-audio-3.0-realtime-plus（语音进/语音出、server_vad、原生多轮、function call）；EchoGate 半双工门防自回声；AEC 全双工打断（v0.29.0，--chat-aec）：echo_cancel.py 本地回声消除 + 双讲判定，电脑说话时也能开口插话；操作电脑→desktop_task 交现有任务链
             播报热停：播报中半开耳朵，喊「停/别说了/闭嘴」短句立刻掐掉播报（--tts-interrupt on|off）
             播报抢话：播报中听到非停词新指令（自动剥掉播报回声）→ 掐播报并转执行（--barge-in on|off）
             眼睛（v0.18.0，--eyes on）：句首「看看我/看看屏幕/用眼睛看一下」→ 按需抓一帧摄像头+屏幕
@@ -93,7 +93,7 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `--fast-cmd on|off`（短指令快路径，默认 on：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类短命令本地 HassIL 模板命中即执行，不调 planner、不起 freefall 子进程；其余/失败/复杂句照旧交 planner）、
 `--vp` / `--no-vp`（声纹门开关：默认读 `bridge.toml voiceprint`，仓库自带配置为 **off** 调试期关闭；`--vp` 显式开、`--no-vp` 显式关；未注册自动放行）、`--vp-thr X`（临时覆盖声纹阈值=无灰区）、
 `--mem-distill on|off`（记忆写入蒸馏，默认 on）/ `--distill-batch N`（满几条蒸馏一次，默认 8）/ `--distill-queue path`（蒸馏队列 JSONL，默认 `~/.freefall-bridge/distill_queue.jsonl`）。
-`--chat off|realtime`（实时语音对话模式，默认 off；realtime=qwen-audio-3.0-realtime-plus 端到端语音会话：直接开口连续聊不用喊唤醒词、语音进语音出、原生多轮上下文）；`--chat-model` / `--chat-voice`（对话模型/音色，默认 qwen-audio-3.0-realtime-plus / longanqian）；`--chat-mute`（不播放，集成测试）；`--chat-no-tools`（纯聊天不接 desktop_task）；`--wav x.wav` 在此模式下当麦克风回放。
+`--chat off|realtime`（实时语音对话模式，默认 off；realtime=qwen-audio-3.0-realtime-plus 端到端语音会话：直接开口连续聊不用喊唤醒词、语音进语音出、原生多轮上下文）；`--chat-model` / `--chat-voice`（对话模型/音色，默认 qwen-audio-3.0-realtime-plus / longanqian）；`--chat-mute`（不播放，集成测试）；`--chat-no-tools`（纯聊天不接 desktop_task）；`--chat-aec on|off`（本地 AEC 全双工打断，默认 on；`--wav`/`--chat-mute` 自动关）；`--wav x.wav` 在此模式下当麦克风回放。
 
 ### 全链路演示：口眼嘴记忆一条龙（v0.27.0，`demo_fullchain.py` + `全链路演示.bat`）
 
@@ -295,7 +295,7 @@ python voice_bridge.py --announce tts --tts-voice 云希  # 直接指定（或 b
 - **显式唤醒词豁免**：听到的话以唤醒词开头、且账本里电脑最近没说过以该唤醒词开头的话 → 一定是真人在叫它（电脑自己说过「电脑，…」时不再豁免）
 - 兼容旧路径：只设 `_announce_text` 的测试桩/直设文案也参与比对；`test_echo_guard.py` **53/53**（分词/归一化、三态、防误剥、账本流式/TTL/上限、播后各分支、双讲抢话、回声+热停、`_announce` 记账、接线断言）；回归 tts_interrupt 56 / barge 54 / mouth 58 / tts_stream 42 / tts_announcer 41 / harness 89 全过
 
-### 实时语音对话：直接开口就能连续聊（v0.28.0，`--chat realtime` + `realtime_chat.py`）
+### 实时语音对话：直接开口就能连续聊；电脑说话时也能插话打断（v0.29.0，`--chat realtime` + `--chat-aec` + `echo_cancel.py`）
 
 前面所有能力都是「唤醒词 → 听一句转文字 → planner 慢思考/执行 → TTS 播报」的任务式问答，没有闲聊/快速问答通道，也不能自然地一句接一句聊。这一版接上 Token Plan 网关的端到端实时语音对话模型 **qwen-audio-3.0-realtime-plus**（WebSocket 事件流：16k 语音进 / 24k 语音+文本出）：
 
@@ -321,7 +321,12 @@ python voice_bridge.py --chat realtime --wav voice_sample.wav --chat-mute --no-l
 - **聊天顺手办事（`desktop_task` 工具）**：模型判断要操作电脑时调 `desktop_task{task:"主人原话"}` → 桥的 `_chat_on_task` 走现有全链路（记忆召回 → 快路径/规划 → 执行 → 落档）→ `{"ok":…,"result":…}` 回填 → 模型用一句口语告诉主人（对话模式下 `_announce` 只捕获文案不重复 TTS，避免双声）；实测「帮我打开画图」→ 记忆命中 5 条 + 快路径 launch mspaint 97ms 真打开 → 模型说「画图已经打开了。」
 - **转写显示**：`[你]` 用 `user_delta` 增量实时打印（`completed` 晚到也不会倒序）；`[电脑]` 流式文本 + 语音；退出打 `[对话小结]`（轮次 / 主人话 / 回复 / 语音秒 / 工具调用 / 挡掉帧 / 错误）
 - **离线测试** `test_realtime_chat.py` **103/103**（事件解析 / session 载荷 / 假 WS 握手分片回传 / EchoGate / PcmSpeaker 播放队列 / Host 事件处理与工具去重 / Host run 全链路 / 桥接线断言）；真机实测见 `openspec/specs/realtime-chat/spec.md`
-- 限制：初版是**半双工**（电脑说话时不收麦，不能边说边插话——真全双工打断需声学 AEC，模型侧支持 server_vad / smart_turn_v2 随时插话，门放开即可）；模型上下文 300s/50 轮后自动忘更早的；需联网；`--chat` 默认 off，不影响原有唤醒门/ASR/planner 主循环
+- **全双工打断（v0.29.0，`--chat-aec on` + `echo_cancel.py`，默认开）**：电脑正在说话（喇叭在播）时主人开口 → 立刻停播 + 取消这轮回答 + 转听主人。本地纯 numpy AEC：`PcmSpeaker` 每播一块（24k → 16k）把参考信号喂 `RefRing` → `EchoCanceller`（FFT 互相关延迟估计 + 128ms 时域 NLMS，合成稳态 ERLE 26.2dB）把麦克风里的喇叭声减掉 → `BargeInDetector`（残差 RMS ≥ 0.012 且 残差/麦克风 ≥ 0.42 连续 4 帧 ≈ 80ms，且 AEC 已收敛）判「主人在插话」→ `speaker.stop()` 丢未播块 + `EchoGate.on_interrupted()` 立刻放行麦克风 + `response.cancel` 取消回答 + 丢弃这轮残留音频 → 下一帧起麦克风直通服务端（主人这句话被 server_vad 接住 → 新回答）。判定全部在本地完成：AEC 未收敛/判不准时**不触发**（等价原半双工，不会把电脑自己的声音当主人）
+  - 真机台架 `aec_bench.py`：扬声器播「电脑」语音 + 麦克风实录量 ERLE / 是否误触发；`--barge` 叠一段「主人」语音验打断（`python aec_bench.py` / `python aec_bench.py --barge`）
+  - 离线验证：`test_echo_cancel.py` **29/29**（延迟估计 ±32 样本、ERLE 26.2dB、4s 纯回声 0 误触发、2.0s 双讲 2.06s 命中）；`test_realtime_chat.py` **124/124**（新增 AEC 打断全链路：纯回声不上云不误触 → 双讲命中 → stop 1 次 + interrupted + 下一帧放行 + `response.cancel` 1 次 + 残留 audio_delta 不进 speaker + 新回答正常）
+  - 开关：`--chat-aec off`（或 `bridge.toml chat_aec = "off"`）退回半双工静音门；`--wav` 离线回放与 `--chat-mute` 自动关闭 AEC（回放没有真实声学回声，不能拿来回放触发打断）
+  - 注意：AEC 需要几百毫秒~1 秒收敛，电脑刚开口的头 ~0.5s 内不判打断；本机实测外放→麦克风回声很弱（SNR 低）时 AEC 不收敛会自动退化半双工（安全，不误打断），换声学设备正常可用 `aec_bench.py` 复测
+- 限制：半双工兜底（AEC 不收敛/关闭时电脑说话不收音，不能边说边插话）；模型上下文 300s/50 轮后自动忘更早的；需联网；`--chat` 默认 off，不影响原有唤醒门/ASR/planner 主循环
 - 配置：`bridge.toml` 注释示例 `chat = "off"` / `chat_model` / `chat_voice`；代码默认 `qwen-audio-3.0-realtime-plus` / `longanqian`（3.0 另有 longanlingxin / longanlingxi / longanxiaoxin / longanlufeng 音色）
 
 ### 播报热停：播报中喊「停」立刻掐掉（v0.15.0，`--tts-interrupt`）
@@ -664,6 +669,7 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 音色目录：中文名选声音 + 试听页（v0.26.0，add-tts-voice-catalog）：`tts_voices.py` 16 个内置音色（edge 14 中文：普通话 6/东北/陕西/粤语 3/台湾国语 3；sapi 2：慧慧/Zira）+ `resolve_voice`（中文名/别名/口语后缀/id 不区分大小写，未知原样透传）+ `voice_label`；`tts_providers.py` 合成前解析 + `--list-voices`/`--preview 音色`；`harness` 解析与 `describe` 标签；`voice_audition.py` 生成 `voice_samples/index.html` 16 卡试听页（audio + 复制命令/配置，失败不中断）
 - [x] 人机同说区分 / 防自循环回声防火墙（v0.27.0，add-echo-guard）：`echo_guard.py` 拼音级比对三态 echo/mixed/human（连续 ≥2 音节匹配块、双覆盖闸防误剥、数字刻度残余判 echo、`EchoGuard` 账本流式更新 + TTL 6s + 最多 6 句）+ `voice_bridge` 播后过滤（`[回声拦截]` drop / `[双讲]` replace / pass，唤醒词豁免）+ 双讲抢话只取人话 + 热停不误触发 + `_announce` 记账
 - [x] 原生实时语音对话（v0.28.0，add-realtime-chat）：`realtime_chat.py`（`RealtimeChat` WS 会话 + `EchoGate` 半双工防回声 + `PcmSpeaker` 24k 流式播放 + `RealtimeChatHost`）+ `voice_bridge.py --chat realtime`（模型/音色/静音参数、`--wav` 离线回放）+ `desktop_task` 工具交现有任务链（记忆/快路径/规划/执行/落档）；`test_realtime_chat.py` 103/103；真机两轮中文多轮、打开画图工具链、真声模式均通过
+- [x] 实时对话本地 AEC 全双工打断（v0.29.0，add-realtime-aec）：`echo_cancel.py`（RefRing 参考缓冲 + FFT互相关延迟估计 + 128ms NLMS + 双讲判定）、`realtime_chat.py`（`PcmSpeaker.on_ref` / `cancel_response` / `EchoGate.on_interrupted` / `RealtimeChatHost(aec=)` 停播+取消+放行+丢残留）、`voice_bridge.py --chat-aec`、`aec_bench.py` 真机台架；`test_echo_cancel.py` 29/29、`test_realtime_chat.py` 124/124
 - [ ] 记忆自动同步（2026-12-21 正式立项 `add-memory-auto-sync`，活跃提案 0/14 待排期）：`mem_sync.py` 定期调度层（默认 off 只报告 / add-only 仅自动新增；锁 + 审计 + 计划任务；实时 Phase C 另开）
 
 ## License

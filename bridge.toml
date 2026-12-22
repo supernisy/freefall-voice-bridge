@@ -112,6 +112,12 @@ mouth = "auto"
 #   longanlingxin / longanlingxi / longanxiaoxin / longanlufeng）
 # chat_model = "qwen-audio-3.0-realtime-plus"
 # chat_voice = "longanqian"
+# 实时对话本地 AEC 全双工打断（add-realtime-aec，v0.29.0）：
+#   on  = 默认：电脑说话(喇叭出声)时也能开口插话——本地 NLMS 回声消除把喇叭声从麦克风里减掉，
+#         残差能量/占比够高且持续 60~80ms 判定主人在说话 → 立刻停播 + 取消这轮回答 + 转听主人；
+#         收敛前/判不准时不会触发（退化为半双工），不会把电脑自己的声音当成主人
+#   off = 退回半双工静音门：回答中/喇叭还在播时麦克风整段不推，只能等它说完
+# chat_aec = "on"
 # 指令邮箱（add-command-mailbox，v0.20.0）：任务执行中听到的话不再直接丢弃
 #   on  = 排队（FIFO，默认最多 5 条），当前任务结束后自动接着执行；含「不对/改成/换成/应该是/说错了…」
 #         判改口（Steer）→ 清空旧队列、中止当前任务、新话排最前执行；说「停」立即清空邮箱（停止=全停）

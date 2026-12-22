@@ -11,8 +11,12 @@ WebSocket 实时会话，把麦克风 16k PCM 持续推给模型，模型自己�
     connector 可注入，离线测试不联网；
   - EchoGate：半双工防自回声门——模型回答中 / 扬声器还在播 / 尾音未散的窗口里，
     不把麦克风音频推给模型，避免电脑自己的声音从喇叭回到麦克风被当成「主人在说话」而自循环；
-  - PcmSpeaker：24kHz int16 PCM 流式播放（独立线程 + 60ms 分块写；write 可注入）；
+    on_interrupted() 让打断后立刻放行，不再等尾音；
+  - PcmSpeaker：24kHz int16 PCM 流式播放（独立线程 + 60ms 分块写；write 可注入；
+    on_ref(arr, rate) 在每块播前回调，把播放参考信号喂给本地 AEC）；
   - RealtimeChatHost：把上面拼起来——喂麦、收事件、打印 [你]/[电脑]、播放、function call；
+    传入 aec（echo_cancel.BargeInAec）时，扬声器忙的窗口内麦克风帧改送本地 AEC 不上云，
+    命中双讲 → 停播 + cancel_response() 取消这轮回答（--chat-aec，v0.29.0 全双工打断）；
   - DESKTOP_TOOL：desktop_task 工具定义——聊天中主人要操作电脑时，模型调它把原话交给
     现有电脑座舱任务链路（planner/执行器/记忆），结果回给模型由模型口语播报。
 
@@ -235,6 +239,10 @@ class RealtimeChat:
         if trigger_response:
             await self.send_event({"type": "response.create"})
 
+    async def cancel_response(self):
+        """打断（barge-in）：取消正在进行中的回答（服务端结束后回 response.done）。"""
+        await self.send_event({"type": "response.cancel"})
+
     async def recv(self, timeout=None):
         if self._ws is None:
             raise RealtimeChatError("会话未连接")
@@ -268,16 +276,27 @@ class EchoGate:
     def __init__(self, tail_sec=DEFAULT_TAIL_SEC):
         self.tail_sec = float(tail_sec)
         self.responding = False
+        self.interrupted = False
         self._last_busy = -1e9
 
     def on_response_started(self):
         self.responding = True
+        self.interrupted = False
 
     def on_response_done(self):
         self.responding = False
+        self.interrupted = False
+
+    def on_interrupted(self):
+        """主人打断（AEC 判定）：立刻退出「电脑在说话」状态，不等尾巴，马上放行麦克风。"""
+        self.responding = False
+        self.interrupted = True
+        self._last_busy = -1e9
 
     def allow_mic(self, busy=False, now=None):
         now = time.monotonic() if now is None else float(now)
+        if self.interrupted:
+            return True
         if self.responding or busy:
             self._last_busy = now
             return False
@@ -296,9 +315,10 @@ class PcmSpeaker:
     busy()：还有块没写完（含队列里未播的）→ 半双工门用它判断「喇叭还在响」。
     """
 
-    def __init__(self, rate=RATE_OUT, write=None, block_ms=60):
+    def __init__(self, rate=RATE_OUT, write=None, block_ms=60, on_ref=None):
         self.rate = int(rate)
         self._write = write
+        self.on_ref = on_ref      # 播每块前回调 on_ref(arr_float32, rate)：给 AEC 当参考信号（add-realtime-aec）
         self._block_bytes = max(2, int(self.rate * block_ms / 1000) * 2)
         self._q = queue.Queue()
         self._lock = threading.Lock()
@@ -329,11 +349,16 @@ class PcmSpeaker:
                 if item is None:
                     break
                 try:
+                    import numpy as np
+                    arr = np.frombuffer(item, dtype="<i2").astype("float32") / 32768.0
+                    if self.on_ref is not None:
+                        try:
+                            self.on_ref(arr, self.rate)
+                        except Exception:
+                            pass
                     if self._write is not None:
-                        self._write(_pcm16_to_float(item), self.rate)
+                        self._write(arr, self.rate)
                     else:
-                        import numpy as np
-                        arr = np.frombuffer(item, dtype="<i2").astype("float32") / 32768.0
                         stream.write(arr.reshape(-1, 1))
                 except Exception:
                     pass
@@ -383,10 +408,14 @@ class RealtimeChatHost:
     """实时对话主机：麦克风喂入 → WS → 播放/打印/任务工具调用。桥只用 start/feed_mic/run/stop。"""
 
     def __init__(self, chat, speaker=None, gate=None, on_task=None,
-                 on_user_text=None, on_assistant_text=None, log=None):
+                 on_user_text=None, on_assistant_text=None, log=None, aec=None):
         self.chat = chat
         self.speaker = speaker or PcmSpeaker()
         self.gate = gate or EchoGate()
+        self.aec = aec                          # echo_cancel.BargeInAec；None=原半双工静音门
+        if aec is not None and getattr(self.speaker, "on_ref", None) is None:
+            # 播放器每播一块就把参考信号推给 AEC（声卡实际播出的 24k → AEC 内部转 16k 对齐）
+            self.speaker.on_ref = aec.push_ref
         self.on_task = on_task                 # async/sync (name, args) -> str
         self.on_user_text = on_user_text
         self.on_assistant_text = on_assistant_text
@@ -398,13 +427,34 @@ class RealtimeChatHost:
         self._reply_open = False
         self._user_buf = []
         self._user_open = False
+        self._barge_pending = False             # 打断待发 response.cancel（pump 循环消费）
+        self._drop_audio = False                # 打断后丢弃这轮残留的 audio_delta
         self.stats = {"turns": 0, "user_texts": 0, "reply_texts": 0,
-                      "audio_bytes": 0, "task_calls": 0, "errors": 0, "dropped_frames": 0}
+                      "audio_bytes": 0, "task_calls": 0, "errors": 0,
+                      "dropped_frames": 0, "barge_ins": 0, "aec_frames": 0}
 
     # ---- 音频输入（麦克风回调线程调用）----
     def feed_mic(self, pcm16, now=None):
-        """喂一帧 16k PCM16 麦克风数据；半双工门关/队列满时丢弃并返回 False。"""
+        """喂一帧 16k PCM16 麦克风数据；半双工门关/队列满时丢弃并返回 False。
+
+        AEC 模式（self.aec 非空）：电脑正在出声（speaker.busy）时本帧不进服务端，
+        而是送本地 AEC 做回声消除 + 双讲判定；判定主人开口 → 停播 + 取消回答 + 放行麦克风；
+        没判定 → 丢弃（等价半双工），等下一帧继续听。
+        """
         if self._stop or not pcm16:
+            return False
+        if (self.aec is not None and not self.gate.interrupted
+                and self.speaker.busy()):
+            self.stats["aec_frames"] += 1
+            try:
+                verdict = self.aec.feed_pcm16(pcm16)
+            except Exception:
+                verdict = None
+            if verdict is None or not verdict.get("barge"):
+                self.stats["dropped_frames"] += 1
+                return False
+            self._do_barge_in(verdict)
+            self.stats["dropped_frames"] += 1
             return False
         if not self.gate.allow_mic(self.speaker.busy(), now):
             self.stats["dropped_frames"] += 1
@@ -416,11 +466,36 @@ class RealtimeChatHost:
             self.stats["dropped_frames"] += 1
             return False
 
+    def _do_barge_in(self, verdict=None):
+        """打断：停播（丢未播块）+ 退出回答状态马上放行麦克风 + 让 pump 循环发 response.cancel。"""
+        self.stats["barge_ins"] += 1
+        was_responding = bool(self.gate.responding)
+        self.gate.on_interrupted()
+        self.speaker.stop()
+        self._drop_audio = True
+        if was_responding:
+            self._barge_pending = True
+        v = verdict or {}
+        extra = ""
+        if v.get("delay_ms") is not None:
+            extra = (f"（延迟 {v['delay_ms']:.0f}ms · ERLE {v.get('erle_db', 0.0):.1f}dB"
+                     f" · 残差占比 {v.get('ratio', 0.0):.2f}）")
+        self.log(f"\n[打断] 主人开口插话 → 停止播报、这轮回答作废{extra}", flush=True)
+
     def stop(self):
         self._stop = True
 
     async def _pump_loop(self):
         while not self._stop:
+            if self._barge_pending:
+                self._barge_pending = False
+                fn = getattr(self.chat, "cancel_response", None)
+                if fn is not None:
+                    try:
+                        await fn()
+                    except Exception as e:
+                        self.stats["errors"] += 1
+                        self.log(f"[打断] 取消回答失败：{type(e).__name__}: {e}", flush=True)
             try:
                 pcm = self._mic_q.get_nowait()
             except queue.Empty:
@@ -479,6 +554,7 @@ class RealtimeChatHost:
                     self.on_user_text(text)
         elif t == "response_started":
             self.gate.on_response_started()
+            self._drop_audio = False
             self._resp_buf = []
             self._reply_open = False
         elif t == "assistant_delta":
@@ -496,11 +572,12 @@ class RealtimeChatHost:
                 self.log("\n[电脑] " + ev["text"], end="", flush=True)
         elif t == "audio_delta":
             audio = ev.get("audio") or b""
-            if audio:
+            if audio and not self._drop_audio:
                 self.stats["audio_bytes"] += len(audio)
                 self.speaker.push(audio)
         elif t == "response_done":
             self.gate.on_response_done()
+            self._drop_audio = False
             if self._reply_open:
                 self.log("", flush=True)
                 self._reply_open = False

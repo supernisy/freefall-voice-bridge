@@ -258,6 +258,7 @@ class FakeChat:
         self.inbox = None
         self.connected = False
         self.closed = False
+        self.cancelled = 0
 
     async def connect(self):
         self.connected = True
@@ -269,6 +270,9 @@ class FakeChat:
 
     async def send_function_result(self, call_id, output, trigger_response=True):
         self.results.append((call_id, output, trigger_response))
+
+    async def cancel_response(self):
+        self.cancelled += 1
 
     async def recv(self, timeout=None):
         try:
@@ -387,6 +391,175 @@ async def test_host_run():
 
 asyncio.run(test_host_run())
 
+# ---------------------------------------------------------------- §8 AEC 全双工打断（add-realtime-aec）
+print("== §8 AEC 打断（回声消除 + 双讲 → 停播/取消/放行）==")
+try:
+    import numpy as np
+    import echo_cancel as ec
+    _has_ec = True
+except Exception:
+    _has_ec = False
+    print("  (跳过：echo_cancel 未就绪)")
+
+
+def _synth_voice(n, seed=1, freq=180.0, rate=16000):
+    rng = np.random.default_rng(seed)
+    t = np.arange(n, dtype=np.float64) / rate
+    f0 = freq * (1.0 + 0.15 * np.sin(2 * np.pi * 0.7 * t) + 0.05 * np.sin(2 * np.pi * 2.3 * t))
+    ph = np.cumsum(2 * np.pi * f0 / rate)
+    sig = sum(np.sin(k * ph) / k for k in range(1, 9)) / 2.5 + 0.35 * rng.standard_normal(n)
+    env = np.zeros(n)
+    step = int(0.2 * rate)
+    for s in range(0, n, step):
+        if rng.random() < 0.75:
+            env[s:s + step] = 1.0
+    win = np.hanning(int(0.02 * rate))
+    win /= win.sum()
+    env = np.convolve(env, win, mode="same")
+    sig = sig * env
+    return (sig / (np.max(np.abs(sig)) + 1e-9)).astype(np.float32)
+
+
+def _room_h(seed=3, length_ms=50, gain=0.6):
+    rng = np.random.default_rng(seed)
+    k = int(16000 * length_ms / 1000)
+    h = rng.standard_normal(k) * np.exp(-np.arange(k) / (k * 0.25))
+    h[0] += 2.0
+    return (h / np.sqrt(np.sum(h * h)) * gain).astype(np.float32)
+
+
+class _StubSpeaker:
+    """测试用播放器桩：busy/stop/push/on_ref 与 PcmSpeaker 同接口。"""
+
+    def __init__(self):
+        self.on_ref = None
+        self._busy = True
+        self.stops = 0
+        self.pushed = []
+
+    def busy(self):
+        return self._busy
+
+    def stop(self):
+        self.stops += 1
+        self._busy = False
+
+    def push(self, pcm):
+        self.pushed.append(pcm)
+
+
+async def test_aec_barge():
+    if not _has_ec:
+        return
+    N = int(3.2 * 16000)
+    D = int(0.12 * 16000)
+    FR = ec.FRAME_SAMPLES
+    ref = _synth_voice(N, seed=11)
+    h = _room_h()
+    conv = np.convolve(ref, h, mode="full")
+    echo = np.zeros(N, np.float32)
+    echo[D:] = conv[:N - D]
+    mic = echo + 0.002 * np.random.default_rng(5).standard_normal(N).astype(np.float32)
+    human = np.zeros(N, np.float32)
+    human[int(2.0 * 16000):] = _synth_voice(N - int(2.0 * 16000), seed=22, freq=240.0) * 1.4
+    mic_dt = np.clip(mic + human, -1, 1)
+    npc = N // FR - 1
+
+    def _pcm(x):
+        return (np.clip(x, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+    # (a) 纯回声：全部被挡（半双工等价）、不误触发打断、AEC 收敛
+    chat = FakeChat()
+    aec = ec.BargeInAec()
+    spk = _StubSpeaker()
+    logs = []
+    host = rc.RealtimeChatHost(chat, speaker=spk, gate=rc.EchoGate(tail_sec=0.0),
+                               aec=aec, log=lambda *a, **k: logs.append("".join(str(x) for x in a)))
+    host.gate.on_response_started()
+    for i in range(npc - 1):
+        aec.push_ref(ref[i * FR:(i + 1) * FR])
+        host.feed_mic(_pcm(mic[i * FR:(i + 1) * FR]))
+    eq(host.stats["barge_ins"], 0, "纯回声不误触发打断")
+    eq(len(chat.audio), 0, "回答中纯回声帧一帧都没推给服务端")
+    check(host.stats["aec_frames"] > 50, f"AEC 监听帧数 {host.stats['aec_frames']}")
+    check(aec.canceller._delay is not None and abs(aec.canceller._delay - D) <= 64,
+          f"AEC 延迟锁定 {aec.canceller._delay}（真值 {D}）")
+    check(aec.last and aec.last["converged"], "纯回声末段已收敛")
+    eq(spk.stops, 0, "未打断不调 speaker.stop")
+
+    # (b) 双讲：第 2.0s 主人开口 → 命中打断 → 停播 + 取消回答 + 放行麦克风 + 丢弃残留音频
+    chat = FakeChat()
+    aec = ec.BargeInAec()
+    spk = _StubSpeaker()
+    logs = []
+    host = rc.RealtimeChatHost(chat, speaker=spk, gate=rc.EchoGate(tail_sec=0.0),
+                               aec=aec, log=lambda *a, **k: logs.append("".join(str(x) for x in a)))
+    host.gate.on_response_started()
+    hit_at = None
+    ok_after = []
+    for i in range(npc - 1):
+        aec.push_ref(ref[i * FR:(i + 1) * FR])
+        ok = host.feed_mic(_pcm(mic_dt[i * FR:(i + 1) * FR]))
+        if host.stats["barge_ins"] and hit_at is None:
+            hit_at = i
+            # 触发帧本身被丢（含回声残留），下一帧起放行
+        elif hit_at is not None:
+            ok_after.append(ok)
+    check(hit_at is not None and abs(hit_at - 100) <= 10, f"双讲在第 {None if hit_at is None else hit_at} 帧触发（真值 100）")
+    eq(host.stats["barge_ins"], 1, "只打断一次")
+    eq(spk.stops, 1, "打断调 speaker.stop 丢未播块")
+    check(host.gate.interrupted, "打断后门标记 interrupted")
+    check(any(ok_after), "打断后麦克风帧恢复放行")
+    check(any("打断" in s for s in logs), "打印 [打断] 日志")
+    # pump 循环消费 response.cancel
+    host._stop = False
+    task = asyncio.create_task(host._pump_loop())
+    await asyncio.sleep(0.06)
+    host.stop()
+    task.cancel()
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):
+        pass
+    eq(chat.cancelled, 1, "打断后发 response.cancel")
+    # 打断后服务端残留 audio_delta 被丢弃，新 response 的音频正常入 speaker
+    await host.handle_event({"type": "audio_delta", "audio": b"\x01\x00" * 500})
+    eq(len(spk.pushed), 0, "打断后残留 audio_delta 不进 speaker")
+    await host.handle_event({"type": "response_done"})
+    await host.handle_event({"type": "response_started"})
+    await host.handle_event({"type": "audio_delta", "audio": b"\x02\x00" * 500})
+    eq(len(spk.pushed), 1, "新一轮回答音频正常播放")
+    check(not host.gate.interrupted, "新回答开始解除 interrupted")
+
+    # (c) 无 aec / 不可打断时保持原半双工行为
+    host2 = rc.RealtimeChatHost(FakeChat(), speaker=rc.PcmSpeaker(rate=24000, write=lambda a, r: None),
+                                gate=rc.EchoGate(tail_sec=0.25))
+    host2.gate.on_response_started()
+    check(not host2.feed_mic(b"\x00\x00" * 320, now=10.0), "无 AEC 时老行为：回答中不推麦")
+    check(host2.stats["barge_ins"] == 0, "无 AEC 不产生打断")
+
+
+asyncio.run(test_aec_barge())
+
+# ---------------------------------------------------------------- §9 打断协议：response.cancel 事件
+print("== §9 RealtimeChat.cancel_response ==")
+
+
+async def test_cancel():
+    ws = FakeWS([json.dumps({"type": "session.updated"})])
+    c = rc.RealtimeChat(key="k", connector=lambda url, key: _ret(ws))
+    await c.connect()
+    await c.cancel_response()
+    check(any(e.get("type") == "response.cancel" for e in ws.sent), "cancel_response 发 response.cancel")
+    await c.close()
+
+
+async def _ret(x):
+    return x
+
+
+asyncio.run(test_cancel())
+
 # ---------------------------------------------------------------- §7 源码接线断言（桥接参数）
 print("== §7 voice_bridge 接线（等桥接完成后生效）==")
 try:
@@ -397,6 +570,8 @@ try:
         check(has_flag, "voice_bridge 有 --chat realtime 参数")
         check(has_method, "voice_bridge 有 _run_realtime_chat")
         check("realtime_chat" in src, "voice_bridge 引入 realtime_chat")
+        check("--chat-aec" in src and "echo_cancel" in src, "voice_bridge 有 --chat-aec 并引入 echo_cancel")
+        check("BargeInAec" in src and "aec=" in src, "voice_bridge 把 AEC 接进 RealtimeChatHost")
     else:
         print("  (跳过：桥接未接线)")
 except OSError:
