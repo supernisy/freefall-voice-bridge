@@ -24,6 +24,7 @@ import io
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -125,6 +126,25 @@ def bridge_args(extra):
 
 
 # ---------------------------------------------------------------- 幕 0 开场
+def _force_rmtree(path):
+    """连只读文件（.git pack 等）一起删干净；删不掉的再试一次。"""
+    def _onerr(func, p, exc):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+        except OSError:
+            pass
+    try:
+        shutil.rmtree(path, onerror=_onerr)
+    except OSError:
+        pass
+    if os.path.exists(path):
+        try:
+            shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            pass
+
+
 def scene0():
     scene(0, "开场自检：钥匙 / 耳朵 / 眼睛 / 音色 / 记忆库")
     key_ok = bool(os.environ.get("TOKEN_PLAN_API_KEY", "").strip())
@@ -137,11 +157,12 @@ def scene0():
         check(False, f"TTS 音色目录可读（{type(ex).__name__}: {ex}）")
     # 记忆库：复制真实库 → 演示副本
     if not KEEP or not os.path.isdir(os.path.join(DEMO_CABIN, "store")):
-        if os.path.isdir(DEMO_CABIN):
-            shutil.rmtree(DEMO_CABIN, ignore_errors=True)
+        if os.path.exists(DEMO_CABIN):
+            _force_rmtree(DEMO_CABIN)
         os.makedirs(RUNS, exist_ok=True)
         if os.path.isdir(REAL_CABIN):
-            shutil.copytree(REAL_CABIN, DEMO_CABIN)
+            # 真实座舱库自带 .git（占内存且 Windows 只读 pack 删不掉），演示副本不拷
+            shutil.copytree(REAL_CABIN, DEMO_CABIN, ignore=shutil.ignore_patterns(".git"))
             src = "真实座舱库副本"
         else:
             os.makedirs(os.path.join(DEMO_CABIN, "store"), exist_ok=True)
