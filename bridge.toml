@@ -102,6 +102,16 @@ barge_in = "on"
 #   on   = 所有任务结果（含快路径/测试占位）都走 LLM 口语播报（调试/演示用）
 #   off  = 关闭：任务结果固定模板文案（--mouth off）
 mouth = "auto"
+# 实时语音对话（add-realtime-chat，v0.28.0）：原生端到端语音会话（qwen-audio-3.0-realtime-plus）
+#   off      = 默认：走原来的「唤醒词→ASR→planner→播报」任务座舱
+#   realtime = 直接说话就能连续多轮聊（语音进语音出、模型自带上下文、不用喊唤醒词，Ctrl+C 退出）；
+#              要操作电脑时模型调 desktop_task 工具 → 交回本机现有任务链（记忆/规划/执行/落档）；
+#              半双工静音门：模型回答中/喇叭还在播/播后 0.25s 不推麦克风，避免电脑自己的声音被当成主人
+# chat = "off"
+# 对话模型与音色（默认 qwen-audio-3.0-realtime-plus / longanqian；3.0 可选音色还有
+#   longanlingxin / longanlingxi / longanxiaoxin / longanlufeng）
+# chat_model = "qwen-audio-3.0-realtime-plus"
+# chat_voice = "longanqian"
 # 指令邮箱（add-command-mailbox，v0.20.0）：任务执行中听到的话不再直接丢弃
 #   on  = 排队（FIFO，默认最多 5 条），当前任务结束后自动接着执行；含「不对/改成/换成/应该是/说错了…」
 #         判改口（Steer）→ 清空旧队列、中止当前任务、新话排最前执行；说「停」立即清空邮箱（停止=全停）

@@ -50,6 +50,7 @@ direct voice control bridge — 对着麦克风说话，直接驱动 freefall �
   python voice_bridge.py --wake 小助手      # 自定义唤醒词
   python voice_bridge.py --wake ""          # 关闭唤醒门（全部响应，测试用）
   python voice_bridge.py --fake-busy 8      # 假任务占位测试（离线验证刹车链路）
+  python voice_bridge.py --chat realtime    # 原生实时语音对话：直接说话多轮连续聊（不用喊唤醒词）
 """
 import argparse, asyncio, glob, json, os, re, subprocess, sys, traceback, urllib.request, wave, time
 from collections import deque
@@ -76,6 +77,7 @@ import mem_distill as distill_mod  # 记忆写入蒸馏（add-memory-distill）�
 import fast_cmd  # 短指令快路径（add-fast-command-path）：5 类确定短命令本地直办，其余回退 planner
 import mouth  # 嘴巴生成层（add-mouth-token-stream）：任务结果 LLM 流式生成口语回应 + 增量分句
 import echo_guard as echo_guard_mod  # 人机同说区分 / 防自循环回声防火墙（add-echo-guard）
+import realtime_chat as rtc_mod  # 原生实时语音对话（add-realtime-chat）：qwen-audio 端到端语音会话，多轮连续聊
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREEFFALL_DIR = os.path.join(HERE, "src-freefall")
@@ -1696,6 +1698,152 @@ class Bridge:
                     await self.on_sentence(line.strip(), "文字")
             await self._flush_distill("会话结束")
 
+    # ---------- 原生实时语音对话（add-realtime-chat）：qwen-audio-3.0-realtime-plus 端到端 ----------
+    async def _chat_on_task(self, name, args):
+        """实时对话里的 desktop_task 工具：把任务交给现有电脑座舱任务链（记忆/规划/执行/落档），返回结果摘要。"""
+        if name != "desktop_task":
+            return json.dumps({"ok": False, "error": f"未知工具 {name}"}, ensure_ascii=False)
+        task = str((args or {}).get("task") or "").strip()
+        if not task:
+            return json.dumps({"ok": False, "error": "task 为空"}, ensure_ascii=False)
+        print(f"  [对话→任务] 「{task}」", flush=True)
+        self._chat_last_reply = ""
+        trace = self._h().begin(task, "对话")
+        err = ""
+        try:
+            await self._invoke_run_task(task, "对话", trace)
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+        finally:
+            try:
+                self._h().finish(trace)
+            except Exception:
+                pass
+        if err:
+            return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+        reply = (getattr(self, "_chat_last_reply", "") or "").strip()
+        outcome = str(getattr(trace, "outcome", "") or "").strip()
+        ok = bool(reply) and not outcome.startswith("执行失败")
+        return json.dumps({"ok": ok, "result": (reply or outcome or "任务已经处理完了")[:240]},
+                          ensure_ascii=False)
+
+    async def _feed_chat_wav(self, host, path):
+        """离线回放：把 wav(16k/16bit/mono 或立体声取首声道) 原速当麦克风喂进实时对话；
+        播完等模型把回复说完（连续 8s 统计不变）→ host.stop()。"""
+        with wave.open(path, "rb") as w:
+            rate, ch, sw, n = w.getframerate(), w.getnchannels(), w.getsampwidth(), w.getnframes()
+            raw = w.readframes(n)
+        if sw != 2:
+            raise ValueError("wav 需 16bit PCM")
+        arr = np.frombuffer(raw, dtype="<i2")
+        if ch > 1:
+            arr = arr.reshape(-1, ch)[:, 0]
+        if rate != rtc_mod.RATE_IN:
+            idx = (np.arange(int(len(arr) * rtc_mod.RATE_IN / rate)) * rate / rtc_mod.RATE_IN).astype(int)
+            arr = arr[np.clip(idx, 0, len(arr) - 1)]
+        pcm = arr.astype("<i2").tobytes()
+        step = 640  # 20ms @16k
+        for i in range(0, len(pcm), step):
+            chunk = pcm[i:i + step]
+            while not host._stop:
+                if host.feed_mic(chunk):
+                    break
+                await asyncio.sleep(0.02)
+            if host._stop:
+                return
+            await asyncio.sleep(0.02)
+        # 静音尾巴：服务端 VAD 必须在持续音频流里看到静音才会收句/触发回复，
+        # 所以推完 wav 后继续按 20ms 推静音，一边等模型说完（统计连续 8s 不变即停）；
+        # 半双工门关着时（模型回答/播报中）feed_mic 返回 False，静音自然不推。
+        silence = b"\x00" * step
+        last = (host.stats["audio_bytes"], host.stats["turns"], host.stats["task_calls"])
+        t_last = time.time()
+        while not host._stop:
+            await asyncio.sleep(0.02)
+            host.feed_mic(silence)
+            cur = (host.stats["audio_bytes"], host.stats["turns"], host.stats["task_calls"])
+            if cur != last:
+                last, t_last = cur, time.time()
+            elif time.time() - t_last >= 8.0:
+                break
+        host.stop()
+
+    async def _run_realtime_chat(self):
+        """实时语音对话模式（add-realtime-chat）：qwen-audio 端到端语音会话——语音进语音出、
+        模型原生多轮上下文（≤50 轮/300s）、desktop_task 工具把电脑操作交现有任务链；
+        半双工静音门（模型回答中/喇叭仍在播/尾巴内不推麦克风）防自回声；--wav 可离线回放验证。"""
+        model = getattr(self.args, "chat_model", None) or rtc_mod.DEFAULT_MODEL
+        voice = getattr(self.args, "chat_voice", None) or rtc_mod.DEFAULT_VOICE
+        mute = bool(getattr(self.args, "chat_mute", False))
+        print(f"\n[对话] 原生实时语音：{rtc_mod.describe_chat(model, voice)}", flush=True)
+        print("[对话·防回声] 半双工静音门：模型回答中 / 喇叭还在播 / 播后 0.25s 尾巴内不推麦克风，"
+              "电脑自己的声音不会被当成主人（--chat realtime）", flush=True)
+        print("[对话·多轮] 直接开口即可连续聊，不用喊唤醒词；操作电脑交给 desktop_task → 本机任务链；"
+              "Ctrl+C 退出", flush=True)
+        if not hasattr(self, "_chat_orig_announce"):
+            self._chat_orig_announce = self._announce
+
+        async def _capture_announce(trace, text, sentence_iter=None):
+            self._chat_last_reply = str(text or "").strip()
+            return ""
+
+        self._announce = _capture_announce
+        key = os.environ.get(getattr(self.args, "planner_key_env", None) or rtc_mod.KEY_ENV) \
+            or os.environ.get(rtc_mod.KEY_ENV, "")
+        chat = rtc_mod.RealtimeChat(key=key, model=model, voice=voice,
+                                    tools=[rtc_mod.DESKTOP_TOOL] if not getattr(self.args, "chat_no_tools", False) else None)
+        speaker = rtc_mod.PcmSpeaker(write=(lambda arr, rate: None) if mute else None)
+        host = rtc_mod.RealtimeChatHost(chat, speaker=speaker, on_task=self._chat_on_task)
+        self._chat_host = host
+        loop = asyncio.get_running_loop()
+
+        def _mic_cb(indata, frames, tinfo, status):
+            try:
+                x = np.clip(indata[:, 0], -1.0, 1.0)
+                host.feed_mic((x * 32767.0).astype("<i2").tobytes())
+            except Exception:
+                pass
+
+        stream = None
+        feeder = None
+        if getattr(self.args, "wav", None):
+            print(f"[对话·回放] 用 wav 当麦克风：{self.args.wav}（不占真麦克风）", flush=True)
+            feeder = asyncio.create_task(self._feed_chat_wav(host, self.args.wav))
+        else:
+            stream = sd.InputStream(samplerate=rtc_mod.RATE_IN, channels=1, dtype="float32",
+                                    callback=_mic_cb)
+            stream.start()
+            print("[麦克风已开] 直接说话开始聊…", flush=True)
+        try:
+            await host.run()
+        except rtc_mod.RealtimeChatError as e:
+            print(f"[对话] 启动失败：{e}", flush=True)
+            raise
+        except KeyboardInterrupt:
+            pass
+        finally:
+            host.stop()
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+            if feeder is not None:
+                feeder.cancel()
+                try:
+                    await feeder
+                except (asyncio.CancelledError, Exception):
+                    pass
+            try:
+                self._announce = self._chat_orig_announce
+            except Exception:
+                pass
+            st = host.stats
+            print(f"\n[对话小结] 轮次 {st['turns']} · 主人话 {st['user_texts']} 句 · 回复 {st['reply_texts']} 句 · "
+                  f"语音 {round(st['audio_bytes'] / (rtc_mod.RATE_OUT * 2), 2)}s · 工具调用 {st['task_calls']} 次"
+                  f" · 半双工挡掉麦克风帧 {st['dropped_frames']} · 错误 {st['errors']}", flush=True)
+
     def _vp_unit(self):
         """声纹分数单位：v3 AS-Norm 档为 z，余弦档为 sim（只影响日志/trace 标注）。"""
         p = getattr(self, "vp_prof", None)
@@ -1703,6 +1851,10 @@ class Bridge:
 
     async def run(self):
         self.loop = asyncio.get_running_loop()
+        # 实时语音对话模式（add-realtime-chat）：独立音频通道，不走唤醒门/ASR/planner 主循环
+        if str(getattr(self.args, "chat", "off") or "off").lower() == "realtime":
+            await self._run_realtime_chat()
+            return
         text_mode = getattr(self.args, "text", None) is not None
         # 声纹档案懒加载：--no-vp 或未注册时自动跳过（文字模式跳过声纹：没有音频）
         if self.args.vp and not text_mode:
@@ -2201,6 +2353,14 @@ def apply_settings(args, cfg):
         args.workmem_ttl = float(args.workmem_ttl)
     args.workmem_turns = max(1, min(12, args.workmem_turns))
     args.workmem_ttl = max(5.0, args.workmem_ttl)
+    # 实时语音对话（add-realtime-chat）：off|realtime；模型/音色（命令行 > bridge.toml > 默认）
+    chv = getattr(args, "chat", None)
+    if chv is None:
+        chv = cfg.get("chat", "off")
+    chv = str(chv or "off").strip().lower()
+    args.chat = chv if chv in ("off", "realtime") else "off"
+    args.chat_model = str(getattr(args, "chat_model", None) or cfg.get("chat_model") or rtc_mod.DEFAULT_MODEL).strip()
+    args.chat_voice = str(getattr(args, "chat_voice", None) or cfg.get("chat_voice") or rtc_mod.DEFAULT_VOICE).strip()
     # 输入层 ASR 通道（split-input-layer）：dashscope 云端实时（默认）| local 本地 SenseVoice 离线
     av = getattr(args, "asr", None)
     if av is None:
@@ -2384,6 +2544,9 @@ def apply_settings(args, cfg):
             "fast_cmd": args.fast_cmd,
             "mouth": args.mouth,
             "vp": "on" if args.vp else "off",
+            "chat": getattr(args, "chat", "off"),
+            "chat_model": getattr(args, "chat_model", rtc_mod.DEFAULT_MODEL),
+            "chat_voice": getattr(args, "chat_voice", rtc_mod.DEFAULT_VOICE),
             "mem_distill": args.mem_distill, "distill_batch": args.distill_batch,
             "distill_queue": args.distill_queue}
 
@@ -2394,6 +2557,18 @@ def main():
                     help="文字输入模式：把文字当「你说的话」，跳过麦克风/KWS/VAD/ASR/声纹，"
                          "直接走闸门→记忆→执行器→落档；传 - 从 stdin 逐行读（交互式文字座舱，空行退出）")
     ap.add_argument("--wav", help="用 WAV 文件代替麦克风(测试)")
+    ap.add_argument("--chat", choices=("off", "realtime"), default=None,
+                    help="实时语音对话模式(默认 bridge.toml chat 或 off)：realtime=qwen-audio 端到端语音会话，"
+                         "语音进语音出、模型原生多轮/打断、直接说话连续聊不用喊唤醒词；"
+                         "operation 交给 desktop_task 工具走现有任务链；--wav 可离线回放测试")
+    ap.add_argument("--chat-model", default=None,
+                    help="实时对话模型(默认 bridge.toml chat_model 或 qwen-audio-3.0-realtime-plus)")
+    ap.add_argument("--chat-voice", default=None,
+                    help="实时对话音色(默认 bridge.toml chat_voice 或 longanqian；3.0 另有 longanlingxin/longanlingxi/longanxiaoxin/longanlufeng)")
+    ap.add_argument("--chat-mute", action="store_true",
+                    help="实时对话不播放模型语音（只看转写/统计，集成测试用）")
+    ap.add_argument("--chat-no-tools", action="store_true",
+                    help="实时对话不接 desktop_task 工具（纯聊天）")
     ap.add_argument("--wake", default=None,
                     help="唤醒词：默认用 bridge.toml 或「电脑」；逗号分隔多词「电脑,小助手」；传空字符串关闭唤醒门")
     ap.add_argument("--followup-sec", type=float, default=None, help="跟进窗口秒数(默认 bridge.toml 或 25)")

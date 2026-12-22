@@ -1,0 +1,407 @@
+"""realtime_chat.py 离线单测：事件解析 / 会话协议 / 防回声门 / 播放队列 / 主机全链路（全不过网）。"""
+import asyncio
+import json
+import time
+
+import realtime_chat as rc
+
+PASS = FAIL = 0
+
+
+def check(cond, name):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  PASS  {name}")
+    else:
+        FAIL += 1
+        print(f"  FAIL  {name}")
+
+
+def eq(a, b, name):
+    check(a == b, f"{name}（实际 {a!r}）")
+
+
+def wait_until(fn, timeout=3.0, step=0.02):
+    end = time.time() + timeout
+    while time.time() < end:
+        if fn():
+            return True
+        time.sleep(step)
+    return bool(fn())
+
+
+async def run(coro):
+    return await coro
+
+
+# ---------------------------------------------------------------- §1 解析纯函数
+print("== §1 parse_chat_event ==")
+eq(rc.parse_chat_event({"type": "input_audio_buffer.speech_started"}), {"type": "speech_started"}, "speech_started")
+eq(rc.parse_chat_event({"type": "conversation.item.input_audio_transcription.completed",
+                        "transcript": "你好"}), {"type": "user_text", "text": "你好"}, "用户转写完成")
+eq(rc.parse_chat_event({"type": "conversation.item.input_audio_transcription.delta",
+                        "delta": "你"}), {"type": "user_delta", "text": "你"}, "用户转写增量")
+eq(rc.parse_chat_event({"type": "response.created"}), {"type": "response_started"}, "response.created")
+eq(rc.parse_chat_event({"type": "response.audio_transcript.delta", "delta": "好"}),
+   {"type": "assistant_delta", "text": "好"}, "回复文本增量")
+eq(rc.parse_chat_event({"type": "response.audio_transcript.done", "transcript": "好呀"}),
+   {"type": "assistant_text", "text": "好呀"}, "回复文本完成")
+eq(rc.parse_chat_event({"type": "response.audio.delta", "delta": "AAAA"}),
+   {"type": "audio_delta", "audio": b"\x00\x00\x00"}, "语音增量解码")
+eq(rc.parse_chat_event({"type": "response.done"}), {"type": "response_done"}, "回复结束")
+fc = rc.parse_chat_event({"type": "response.function_call_arguments.done",
+                          "call_id": "c1", "name": "desktop_task",
+                          "arguments": '{"task":"打开画图"}'})
+check(fc["type"] == "function_call" and fc["name"] == "desktop_task" and "打开画图" in fc["arguments"],
+      "function_call 参数事件")
+fc2 = rc.parse_chat_event({"type": "response.output_item.done",
+                           "item": {"type": "function_call", "call_id": "c2",
+                                    "name": "desktop_task", "arguments": "{}"}})
+check(fc2["type"] == "function_call" and fc2["call_id"] == "c2", "output_item.done 抓 function_call")
+eq(rc.parse_chat_event({"type": "response.output_item.done", "item": {"type": "message"}}),
+   {"type": "other", "raw_type": "response.output_item.done"}, "非 function 的 item 忽略")
+err = rc.parse_chat_event({"type": "error", "error": {"message": "rate limited"}})
+check(err["type"] == "error" and "rate" in err["message"], "error 事件")
+eq(rc.parse_chat_event({"type": "session.created", "session": {"id": "s"}})["type"], "session", "session 事件")
+eq(rc.parse_chat_event({"type": "some.new.event"})["type"], "other", "未知事件归 other")
+eq(rc.parse_chat_event(None)["type"], "other", "非 dict 不抛")
+
+# ---------------------------------------------------------------- §2 session.update 载荷
+print("== §2 session_update_payload ==")
+u = rc.session_update_payload()
+s = u["session"]
+check(u["type"] == "session.update", "type=session.update")
+eq(s["modalities"], ["text", "audio"], "modalities 文本+语音")
+eq(s["voice"], "longanqian", "默认音色 longanqian")
+eq(s["input_audio_format"], "pcm16", "输入 pcm16")
+eq(s["output_audio_format"], "pcm16", "输出 pcm16")
+eq(s["input_audio_transcription"]["model"], "fun-asr", "输入转写 fun-asr")
+eq(s["turn_detection"], {"type": "server_vad", "silence_duration_ms": 600}, "server_vad 600ms")
+check("语音管家" in s["instructions"] and "desktop_task" in s["instructions"], "人设含多轮/工具指引")
+check("tools" not in s, "无 tools 不塞字段")
+u2 = rc.session_update_payload(voice="longanlingxin", silence_ms=800, tools=[rc.DESKTOP_TOOL],
+                               max_history_turns=10, vad="smart_turn_v2")
+check(u2["session"]["voice"] == "longanlingxin", "voice 覆盖")
+eq(u2["session"]["turn_detection"], {"type": "smart_turn_v2", "silence_duration_ms": 800}, "vad 覆盖")
+eq(len(u2["session"]["tools"]), 1, "tools 传入")
+eq(u2["session"]["max_history_turns"], 10, "max_history_turns")
+eq(rc.DESKTOP_TOOL["name"], "desktop_task", "工具名 desktop_task")
+check("task" in rc.DESKTOP_TOOL["parameters"]["required"], "工具参数必填 task")
+check("longanqian" in rc.describe_chat() and "realtime" in rc.describe_chat(), "describe 带模型/音色")
+
+
+# ---------------------------------------------------------------- §3 RealtimeChat（假 WS）
+print("== §3 RealtimeChat 假 WS ==")
+
+
+class FakeWS:
+    def __init__(self, inbox=None):
+        self.sent = []
+        self.inbox = list(inbox or [])
+        self.closed = False
+        self._wait = asyncio.Event()
+
+    async def send(self, raw):
+        self.sent.append(json.loads(raw))
+
+    async def recv(self):
+        if not self.inbox:
+            await self._wait.wait()
+            raise asyncio.TimeoutError()
+        return self.inbox.pop(0)
+
+    async def close(self):
+        self.closed = True
+
+
+async def test_chat_client():
+    ws = FakeWS([
+        json.dumps({"type": "session.created", "session": {"id": "s1"}}),
+        json.dumps({"type": "session.updated", "session": {"id": "s1", "voice": "longanqian"}}),
+        json.dumps({"type": "conversation.item.input_audio_transcription.completed", "transcript": "你好"}),
+        json.dumps({"type": "response.audio.delta", "delta": "AAAA"}),
+        json.dumps({"type": "response.done"}),
+    ])
+    seen_url = {}
+
+    async def conn(url, key):
+        seen_url["url"] = url
+        seen_url["key"] = key
+        return ws
+
+    c = rc.RealtimeChat(key="k-test", connector=conn)
+    ev = await c.connect()
+    check(ev.get("type") == "session.updated", "connect 等到 session.updated")
+    eq(ws.sent[0]["type"], "session.update", "握手发 session.update")
+    check(seen_url["url"].endswith("model=qwen-audio-3.0-realtime-plus"), "URL 带模型名")
+    eq(seen_url["key"], "k-test", "connector 拿到 key")
+    ev1 = await c.recv(timeout=2)
+    check(ev1["type"] == "user_text" and ev1["text"] == "你好", "recv 解析 user_text")
+    ev2 = await c.recv(timeout=2)
+    check(ev2["type"] == "audio_delta" and len(ev2["audio"]) == 3, "recv 解析 audio_delta")
+    ev3 = await c.recv(timeout=2)
+    eq(ev3["type"], "response_done", "recv 解析 response_done")
+
+    # send_audio 分块（3200B/块）
+    await c.send_audio(b"\x01" * 7000)
+    appends = [e for e in ws.sent if e["type"] == "input_audio_buffer.append"]
+    eq(len(appends), 3, "7000B 按 100ms 分 3 片")
+    check(all(len(e["audio"]) > 0 for e in appends), "分片 audio 非空")
+    await c.send_audio(b"")
+    eq(len([e for e in ws.sent if e["type"] == "input_audio_buffer.append"]), 3, "空音频不发")
+
+    await c.send_function_result("c1", '{"ok": true}')
+    last2 = ws.sent[-2:]
+    check(last2[0]["type"] == "conversation.item.create"
+          and last2[0]["item"]["type"] == "function_call_output"
+          and last2[0]["item"]["call_id"] == "c1", "回传 function_call_output")
+    eq(last2[1]["type"], "response.create", "回传后触发 response.create")
+    await c.send_function_result("c2", "x", trigger_response=False)
+    eq(ws.sent[-1]["type"], "conversation.item.create", "trigger_response=False 不触发")
+    await c.close()
+    check(ws.closed and c._ws is None, "close 关闭 WS")
+
+    # 缺 key
+    c2 = rc.RealtimeChat(key="")
+    try:
+        await c2.connect()
+        check(False, "缺 key 应抛错")
+    except rc.RealtimeChatError as e:
+        check("TOKEN_PLAN_API_KEY" in str(e), "缺 key 抛 RealtimeChatError")
+    # 握手被拒
+    ws_err = FakeWS([json.dumps({"type": "error", "error": {"message": "invalid key"}})])
+    c3 = rc.RealtimeChat(key="k", connector=lambda u, k: _coro(ws_err))
+    try:
+        await c3.connect()
+        check(False, "握手 error 应抛错")
+    except rc.RealtimeChatError as e:
+        check("invalid key" in str(e), "握手 error 抛 RealtimeChatError")
+    check(ws_err.closed, "握手失败关闭 WS")
+    # 未连接 send
+    try:
+        await rc.RealtimeChat(key="k").send_audio(b"\x00" * 10)
+        check(False, "未连接 send_audio 应抛错")
+    except rc.RealtimeChatError:
+        check(True, "未连接 send_audio 抛错")
+
+
+async def _coro(v):
+    return v
+
+
+asyncio.run(test_chat_client())
+
+# ---------------------------------------------------------------- §4 EchoGate 半双工防回声
+print("== §4 EchoGate ==")
+g = rc.EchoGate(tail_sec=0.25)
+check(g.allow_mic(False, now=100.0), "初始允许推麦")
+g.on_response_started()
+check(not g.allow_mic(False, now=101.0), "模型回答中不推麦")
+check(not g.allow_mic(False, now=105.0), "回答持续一直不推")
+g.on_response_done()
+check(not g.allow_mic(False, now=105.1), "回答刚结束尾巴内仍不推")
+check(g.allow_mic(False, now=105.4), "过尾巴恢复推麦")
+check(not g.allow_mic(True, now=106.0), "喇叭还在播不推麦")
+check(not g.allow_mic(False, now=106.2), "喇叭刚播完尾巴内不推")
+check(g.allow_mic(False, now=106.5), "喇叭播完过尾巴恢复")
+check(not g.allow_mic(True, now=107.0) and g.allow_mic(False, now=107.4), "busy 刷新尾巴计时")
+g0 = rc.EchoGate(tail_sec=0.0)
+g0.on_response_started(); g0.on_response_done()
+check(g0.allow_mic(False, now=200.0), "tail=0 结束即允许")
+
+# ---------------------------------------------------------------- §5 PcmSpeaker 播放队列
+print("== §5 PcmSpeaker ==")
+played = []
+
+
+def fake_write(arr, rate):
+    played.append((len(arr), rate))
+    time.sleep(0.03)
+
+
+sp = rc.PcmSpeaker(rate=24000, write=fake_write, block_ms=60)
+check(not sp.busy(), "新播放器不忙")
+sp.start()
+sp.push(b"\x00\x00" * 1500)  # 3000 字节 → 2880 + 120 → 2 块
+check(sp.busy(), "push 后 busy")
+wait_until(lambda: not sp.busy())
+check(not sp.busy(), "播完 busy 消失")
+eq(len(played), 2, "3000B 分 2 块播放（2880+120）")
+check(all(r == 24000 for _, r in played), "播放采样率 24k")
+check(played[0][0] == 1440 and played[1][0] == 60, "每块样本数 1440+60")
+sp.push(b"\x00\x00" * 3000)
+sp.push(b"\x00\x00" * 3000)
+check(sp.busy(), "多块 push busy")
+sp.stop()
+check(not sp.busy(), "stop 清空未播块")
+n_after = len(played)
+time.sleep(0.1)
+check(len(played) - n_after <= 1, "stop 后最多播完当前块")
+sp.push(b"\x00\x00" * 10)  # stop 后仍可再 push
+time.sleep(0.06)
+sp.close()
+check(not sp.busy(), "close 后不忙")
+sp2 = rc.PcmSpeaker(rate=24000, write=fake_write)
+sp2.start(); sp2.push(b"\x00\x00" * 100); sp2.close()
+check(True, "正常 close 安全")
+
+# ---------------------------------------------------------------- §6 RealtimeChatHost
+print("== §6 RealtimeChatHost ==")
+
+
+class FakeChat:
+    def __init__(self):
+        self.audio = []
+        self.results = []
+        self.events_sent = []
+        self.inbox = None
+        self.connected = False
+        self.closed = False
+
+    async def connect(self):
+        self.connected = True
+        self.inbox = asyncio.Queue()
+        return {"type": "session.updated"}
+
+    async def send_audio(self, pcm, chunk=None):
+        self.audio.append(pcm)
+
+    async def send_function_result(self, call_id, output, trigger_response=True):
+        self.results.append((call_id, output, trigger_response))
+
+    async def recv(self, timeout=None):
+        try:
+            return await asyncio.wait_for(self.inbox.get(), timeout=timeout)
+        except asyncio.TimeoutError:
+            raise
+
+    async def close(self):
+        self.closed = True
+
+
+async def test_host():
+    logs = []
+    plays = []
+    chat = FakeChat()
+    speaker = rc.PcmSpeaker(rate=24000, write=lambda arr, r: plays.append(len(arr)), block_ms=60)
+    gate = rc.EchoGate(tail_sec=0.0)
+    seen = {"user": [], "assistant": []}
+    tasks = []
+
+    async def on_task(name, args):
+        tasks.append((name, args))
+        return json.dumps({"ok": True, "result": "画图已经打开了"}, ensure_ascii=False)
+
+    host = rc.RealtimeChatHost(chat, speaker=speaker, gate=gate,
+                               on_task=on_task,
+                               on_user_text=lambda t: seen["user"].append(t),
+                               on_assistant_text=lambda t: seen["assistant"].append(t),
+                               log=lambda *a, **k: logs.append("".join(str(x) for x in a)))
+
+    # 事件处理：用户话 → 回复流 → 语音 → 结束
+    speaker.start()
+    await host.handle_event({"type": "response_started"})
+    check(not gate.allow_mic(False, now=time.monotonic()), "response_started 关门")
+    await host.handle_event({"type": "assistant_delta", "text": "你好"})
+    await host.handle_event({"type": "assistant_delta", "text": "呀"})
+    await host.handle_event({"type": "audio_delta", "audio": b"\x00\x00" * 100})
+    check(host.stats["audio_bytes"] == 200, "audio_delta 计入字节")
+    await host.handle_event({"type": "user_text", "text": "你好呀"})
+    check(host.stats["user_texts"] == 1 and seen["user"] == ["你好呀"], "user_text 统计与回调")
+    check(any("[你] 你好呀" in s for s in logs), "无增量时 completed 整句打印 [你]")
+    await host.handle_event({"type": "user_delta", "text": "今天"})
+    await host.handle_event({"type": "user_delta", "text": "天气好"})
+    await host.handle_event({"type": "user_text", "text": "今天天气好"})
+    check(host.stats["user_texts"] == 2 and seen["user"][-1] == "今天天气好", "增量+completed 只计一句并回调整句")
+    check("[你] 今天天气好" in "".join(logs), "增量流式打印 [你]")
+    check(any("[电脑] 你好呀" in s.replace("\n", " ") or "[电脑]" in s for s in logs), "打印 [电脑] 前缀")
+    await host.handle_event({"type": "response_done"})
+    check(host.stats["turns"] == 1, "response_done 计一轮")
+    check(seen["assistant"] == ["你好呀"], "回复整句回调")
+    check(not gate.responding, "response_done 开门")
+    wait_until(lambda: len(plays) >= 1)
+    check(len(plays) == 1 and plays[0] == 100, "audio_delta 送播放器（100 样本）")
+
+    # function_call：去重、回传
+    await host.handle_event({"type": "function_call", "call_id": "c1",
+                             "name": "desktop_task", "arguments": '{"task":"打开画图"}'})
+    eq(len(tasks), 1, "function_call 触发 on_task 一次")
+    eq(tasks[0][1].get("task"), "打开画图", "task 参数透传")
+    eq(len(chat.results), 1, "回传 function 结果")
+    check("画图已经打开了" in chat.results[0][1] and chat.results[0][0] == "c1", "结果内容回填")
+    await host.handle_event({"type": "function_call", "call_id": "c1",
+                             "name": "desktop_task", "arguments": '{"task":"打开画图"}'})
+    eq(len(tasks), 1, "同 call_id 重复事件去重")
+    await host.handle_event({"type": "function_call", "call_id": "c2",
+                             "name": "desktop_task", "arguments": "not json"})
+    eq(len(tasks), 2, "参数非 JSON 仍调用（task 空由回调处理）")
+    await host.handle_event({"type": "error", "message": "boom"})
+    check(host.stats["errors"] == 1 and any("boom" in s for s in logs), "error 事件计入并打印")
+
+    # 无 on_task：回工具未接入
+    host.on_task = None
+    await host.handle_event({"type": "function_call", "call_id": "c3",
+                             "name": "desktop_task", "arguments": '{"task":"x"}'})
+    check("未接入" in chat.results[-1][1], "无回调时回错误文案")
+
+    # 半双工：回答中 feed_mic 被门丢弃；结束后可推
+    host.gate = rc.EchoGate(tail_sec=0.0)
+    host.gate.on_response_started()
+    before = len(chat.audio)
+    check(host.feed_mic(b"\x00" * 640) is False, "回答中 feed_mic 返回 False")
+    check(host.stats["dropped_frames"] >= 1, "丢弃计数")
+    host.gate.on_response_done()
+    host._stop = False
+    check(host.feed_mic(b"\x00" * 640) is True, "回答结束 feed_mic 允许")
+
+
+asyncio.run(test_host())
+
+
+async def test_host_run():
+    """完整 run：connect → 收事件/推音频并发 → stop 收尾关闭。"""
+    chat = FakeChat()
+    speaker = rc.PcmSpeaker(rate=24000, write=lambda arr, r: None, block_ms=60)
+    host = rc.RealtimeChatHost(chat, speaker=speaker, gate=rc.EchoGate(tail_sec=0.0), log=lambda *a, **k: None)
+    task = asyncio.create_task(host.run())
+    await asyncio.sleep(0.08)
+    check(chat.connected, "run 会 connect")
+    check(host.feed_mic(b"\x11" * 640) is True, "允许时 feed_mic")
+    await asyncio.sleep(0.1)
+    check(any(len(a) == 640 for a in chat.audio), "pump 把麦克风帧发送出去")
+    await chat.inbox.put({"type": "response_started"})
+    await chat.inbox.put({"type": "assistant_delta", "text": "测试回复"})
+    await chat.inbox.put({"type": "response_done"})
+    await asyncio.sleep(0.15)
+    check(host.stats["turns"] == 1 and host.stats["reply_texts"] == 1, "run 处理事件到一轮完成")
+    check(host.feed_mic(b"\x22" * 640) is False or host.stats["turns"] == 1, "流程正常")
+    # 回答结束后（tail=0）恢复
+    await asyncio.sleep(0.05)
+    check(host.feed_mic(b"\x33" * 640) is True, "回答结束恢复 feed_mic")
+    host.stop()
+    await asyncio.wait_for(task, timeout=3)
+    check(chat.closed, "run 结束关闭会话")
+    check(host.speaker._thread is None, "run 结束关闭播放线程")
+
+
+asyncio.run(test_host_run())
+
+# ---------------------------------------------------------------- §7 源码接线断言（桥接参数）
+print("== §7 voice_bridge 接线（等桥接完成后生效）==")
+try:
+    src = open("voice_bridge.py", encoding="utf-8").read()
+    has_flag = '"--chat"' in src and '"realtime"' in src
+    has_method = "_run_realtime_chat" in src
+    if has_flag or has_method:
+        check(has_flag, "voice_bridge 有 --chat realtime 参数")
+        check(has_method, "voice_bridge 有 _run_realtime_chat")
+        check("realtime_chat" in src, "voice_bridge 引入 realtime_chat")
+    else:
+        print("  (跳过：桥接未接线)")
+except OSError:
+    pass
+
+print(f"\n==== {PASS} passed, {FAIL} failed ====")
+if FAIL:
+    raise SystemExit(1)

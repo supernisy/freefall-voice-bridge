@@ -29,6 +29,7 @@
                   → TtsAnnouncer.say_stream 边收句边合成边播；失败/无 key 回退固定文案（来源句级流式 + 合成流式两层）
             音色目录（v0.26.0，--tts-voice 云希）：tts_voices.py 内置 16 个中文音色（edge 14 / sapi 2），中文名/别名不区分大小写选音色；--list-voices 查表、voice_audition.py 生成试听页
             人机同说区分（v0.27.0，echo_guard.py）：拼音级回声防火墙——电脑刚说过的话被麦克风听回来 → 整句丢弃（防自循环），双讲只剥回声留人话（抢话/热停不被回声盖掉）
+            实时语音对话（v0.28.0，--chat realtime）：realtime_chat.py 直连 qwen-audio-3.0-realtime-plus（语音进/语音出、server_vad、原生多轮、function call）；EchoGate 半双工门防自回声；操作电脑→desktop_task 交现有任务链
             播报热停：播报中半开耳朵，喊「停/别说了/闭嘴」短句立刻掐掉播报（--tts-interrupt on|off）
             播报抢话：播报中听到非停词新指令（自动剥掉播报回声）→ 掐播报并转执行（--barge-in on|off）
             眼睛（v0.18.0，--eyes on）：句首「看看我/看看屏幕/用眼睛看一下」→ 按需抓一帧摄像头+屏幕
@@ -92,6 +93,7 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `--fast-cmd on|off`（短指令快路径，默认 on：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类短命令本地 HassIL 模板命中即执行，不调 planner、不起 freefall 子进程；其余/失败/复杂句照旧交 planner）、
 `--vp` / `--no-vp`（声纹门开关：默认读 `bridge.toml voiceprint`，仓库自带配置为 **off** 调试期关闭；`--vp` 显式开、`--no-vp` 显式关；未注册自动放行）、`--vp-thr X`（临时覆盖声纹阈值=无灰区）、
 `--mem-distill on|off`（记忆写入蒸馏，默认 on）/ `--distill-batch N`（满几条蒸馏一次，默认 8）/ `--distill-queue path`（蒸馏队列 JSONL，默认 `~/.freefall-bridge/distill_queue.jsonl`）。
+`--chat off|realtime`（实时语音对话模式，默认 off；realtime=qwen-audio-3.0-realtime-plus 端到端语音会话：直接开口连续聊不用喊唤醒词、语音进语音出、原生多轮上下文）；`--chat-model` / `--chat-voice`（对话模型/音色，默认 qwen-audio-3.0-realtime-plus / longanqian）；`--chat-mute`（不播放，集成测试）；`--chat-no-tools`（纯聊天不接 desktop_task）；`--wav x.wav` 在此模式下当麦克风回放。
 
 ### 全链路演示：口眼嘴记忆一条龙（v0.27.0，`demo_fullchain.py` + `全链路演示.bat`）
 
@@ -292,6 +294,35 @@ python voice_bridge.py --announce tts --tts-voice 云希  # 直接指定（或 b
   3. **热停**：`_hot_stop_try` 纯回声不误掐；双讲时在剥掉回声后的残余里找停词（「…给你打开了停」仍能掐掉播报）
 - **显式唤醒词豁免**：听到的话以唤醒词开头、且账本里电脑最近没说过以该唤醒词开头的话 → 一定是真人在叫它（电脑自己说过「电脑，…」时不再豁免）
 - 兼容旧路径：只设 `_announce_text` 的测试桩/直设文案也参与比对；`test_echo_guard.py` **53/53**（分词/归一化、三态、防误剥、账本流式/TTL/上限、播后各分支、双讲抢话、回声+热停、`_announce` 记账、接线断言）；回归 tts_interrupt 56 / barge 54 / mouth 58 / tts_stream 42 / tts_announcer 41 / harness 89 全过
+
+### 实时语音对话：直接开口就能连续聊（v0.28.0，`--chat realtime` + `realtime_chat.py`）
+
+前面所有能力都是「唤醒词 → 听一句转文字 → planner 慢思考/执行 → TTS 播报」的任务式问答，没有闲聊/快速问答通道，也不能自然地一句接一句聊。这一版接上 Token Plan 网关的端到端实时语音对话模型 **qwen-audio-3.0-realtime-plus**（WebSocket 事件流：16k 语音进 / 24k 语音+文本出）：
+
+```text
+麦克风 16k PCM ──(半双工门：模型回答中/喇叭还在播/播后 0.25s 不推麦)──► qwen-audio-3.0-realtime-plus（WS，server_vad 600ms，
+                                                                        原生多轮 ≤50 轮/300s，fun-asr 转写）
+   ▲                                                                              │
+   └── 扬声器 24k PCM 流式播放（PcmSpeaker，60ms 分块）◄── response.audio.delta ◄──┤ response.audio_transcript.delta
+                                                                                  └─ function_call desktop_task → 现有任务链
+                                                                                     （记忆召回/快路径/规划/执行/落档）→ 结果回填 → 模型口语播报
+```
+
+```bash
+# 直接开聊（真麦克风）：无需喊「电脑」，说完自动接着听，Ctrl+C 退出
+python voice_bridge.py --chat realtime
+# 离线回放验证：把 wav 当麦克风（英文 voice_sample.wav → 中文回复；两轮中文 → 跨轮记住名字/颜色）
+python voice_bridge.py --chat realtime --wav voice_sample.wav --chat-mute --no-log
+# 在 bridge.toml 里设 chat = "realtime" 也可；对话模型/音色：--chat-model / --chat-voice
+```
+
+- **原生多轮 + 自动断句**：`server_vad` 由服务端判「说完了」，模型自己维护上下文（≤50 轮 / 300s，`max_history_turns` 可调 1~50）；实测两轮中文 wav（「我叫蓝鲸王子，我最喜欢的颜色是蓝色」→「我叫什么名字？我最喜欢什么颜色？」）→ 轮次 4、正确答出「您叫蓝鲸王子呀！」「您最喜欢的颜色是蓝色。」；`voice_sample.wav` 13s 英文 → 中文回复 4.24s 语音
+- **防自循环（半双工回声门 `EchoGate`）**：模型回答中 / 喇叭还在播（`PcmSpeaker.busy()`）/ 播完 0.25s 尾巴内，麦克风帧在入口丢弃（`feed_mic` 返回 False，`dropped_frames` 计数），电脑自己的声音不会从扬声器回到麦克风又被当成「主人说话」；实测 4 轮对话挡掉 248~441 帧
+- **聊天顺手办事（`desktop_task` 工具）**：模型判断要操作电脑时调 `desktop_task{task:"主人原话"}` → 桥的 `_chat_on_task` 走现有全链路（记忆召回 → 快路径/规划 → 执行 → 落档）→ `{"ok":…,"result":…}` 回填 → 模型用一句口语告诉主人（对话模式下 `_announce` 只捕获文案不重复 TTS，避免双声）；实测「帮我打开画图」→ 记忆命中 5 条 + 快路径 launch mspaint 97ms 真打开 → 模型说「画图已经打开了。」
+- **转写显示**：`[你]` 用 `user_delta` 增量实时打印（`completed` 晚到也不会倒序）；`[电脑]` 流式文本 + 语音；退出打 `[对话小结]`（轮次 / 主人话 / 回复 / 语音秒 / 工具调用 / 挡掉帧 / 错误）
+- **离线测试** `test_realtime_chat.py` **103/103**（事件解析 / session 载荷 / 假 WS 握手分片回传 / EchoGate / PcmSpeaker 播放队列 / Host 事件处理与工具去重 / Host run 全链路 / 桥接线断言）；真机实测见 `openspec/specs/realtime-chat/spec.md`
+- 限制：初版是**半双工**（电脑说话时不收麦，不能边说边插话——真全双工打断需声学 AEC，模型侧支持 server_vad / smart_turn_v2 随时插话，门放开即可）；模型上下文 300s/50 轮后自动忘更早的；需联网；`--chat` 默认 off，不影响原有唤醒门/ASR/planner 主循环
+- 配置：`bridge.toml` 注释示例 `chat = "off"` / `chat_model` / `chat_voice`；代码默认 `qwen-audio-3.0-realtime-plus` / `longanqian`（3.0 另有 longanlingxin / longanlingxi / longanxiaoxin / longanlufeng 音色）
 
 ### 播报热停：播报中喊「停」立刻掐掉（v0.15.0，`--tts-interrupt`）
 
@@ -632,6 +663,7 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 嘴巴：生成侧 token 流式口语播报（v0.25.0，add-mouth-token-stream）：`mouth.py`（人设+任务 JSON → SSE token 增量 → `split_deltas` 即到即切句）+ `TtsAnnouncer.say_stream`（共用 `_speak_iter` 后台合成预取边收边播、`on_partial` 刷新回声文本、热停/抢话照旧、异常/空返回空串）+ `--mouth auto|on|off`（默认 auto：非快路径任务生成，快路径/占位保持固定文案；失败回退固定文案；横幅 `[嘴巴]`）
 - [x] 音色目录：中文名选声音 + 试听页（v0.26.0，add-tts-voice-catalog）：`tts_voices.py` 16 个内置音色（edge 14 中文：普通话 6/东北/陕西/粤语 3/台湾国语 3；sapi 2：慧慧/Zira）+ `resolve_voice`（中文名/别名/口语后缀/id 不区分大小写，未知原样透传）+ `voice_label`；`tts_providers.py` 合成前解析 + `--list-voices`/`--preview 音色`；`harness` 解析与 `describe` 标签；`voice_audition.py` 生成 `voice_samples/index.html` 16 卡试听页（audio + 复制命令/配置，失败不中断）
 - [x] 人机同说区分 / 防自循环回声防火墙（v0.27.0，add-echo-guard）：`echo_guard.py` 拼音级比对三态 echo/mixed/human（连续 ≥2 音节匹配块、双覆盖闸防误剥、数字刻度残余判 echo、`EchoGuard` 账本流式更新 + TTL 6s + 最多 6 句）+ `voice_bridge` 播后过滤（`[回声拦截]` drop / `[双讲]` replace / pass，唤醒词豁免）+ 双讲抢话只取人话 + 热停不误触发 + `_announce` 记账
+- [x] 原生实时语音对话（v0.28.0，add-realtime-chat）：`realtime_chat.py`（`RealtimeChat` WS 会话 + `EchoGate` 半双工防回声 + `PcmSpeaker` 24k 流式播放 + `RealtimeChatHost`）+ `voice_bridge.py --chat realtime`（模型/音色/静音参数、`--wav` 离线回放）+ `desktop_task` 工具交现有任务链（记忆/快路径/规划/执行/落档）；`test_realtime_chat.py` 103/103；真机两轮中文多轮、打开画图工具链、真声模式均通过
 - [ ] 记忆自动同步（2026-12-21 正式立项 `add-memory-auto-sync`，活跃提案 0/14 待排期）：`mem_sync.py` 定期调度层（默认 off 只报告 / add-only 仅自动新增；锁 + 审计 + 计划任务；实时 Phase C 另开）
 
 ## License
