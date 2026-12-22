@@ -93,6 +93,10 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `--vp` / `--no-vp`（声纹门开关：默认读 `bridge.toml voiceprint`，仓库自带配置为 **off** 调试期关闭；`--vp` 显式开、`--no-vp` 显式关；未注册自动放行）、`--vp-thr X`（临时覆盖声纹阈值=无灰区）、
 `--mem-distill on|off`（记忆写入蒸馏，默认 on）/ `--distill-batch N`（满几条蒸馏一次，默认 8）/ `--distill-queue path`（蒸馏队列 JSONL，默认 `~/.freefall-bridge/distill_queue.jsonl`）。
 
+### 全链路演示：口眼嘴记忆一条龙（v0.27.0，`demo_fullchain.py` + `全链路演示.bat`）
+
+双击 `全链路演示.bat` 自动跑 5 幕（约 65 秒，云希真声；检查项 **30/30**，完整日志 `runs/demo-fullchain.log`）：幕 1 耳+手+嘴（记住偏好 → 快路径开关画图 → 嘴巴口语 + TTS）；幕 2 记忆（跨会话偏好 → L4 背景底库 → 工作记忆指代 → 自动蒸馏）；幕 3 眼睛（看看我）；幕 4 回声防火墙（echo / mixed / human + 6 秒保护期）；幕 5 编排账单汇总。参数 `--no-tts` / `--no-eyes` / `--keep`；演示库隔离在 `runs/demo-cabin`（真实记忆库零改动）。真人互动：`全链路演示-文字互动.bat`（打字=说话）/ `全链路演示-真麦互动.bat`（真麦 + 声纹 + watch），先打印台词卡（`python demo_fullchain.py --card`），按 ①~⑧ 照着说。细节见 `怎么玩.md`。
+
 ### 输入层细分（v0.11.0，耳朵可换：云端 / 本地离线 + 新 AI 可切）
 
 输入层不再和 DashScope 实时 WS 焊死：`asr_providers.py` 定义 `AsrChannel` 契约（`open / send / commit / recv / close` → 归一化事件 `delta / completed / speech_started / speech_stopped`），主循环只消费事件，闸门/刹车/记忆/执行器零改动。
