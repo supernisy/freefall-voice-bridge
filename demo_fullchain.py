@@ -339,8 +339,9 @@ def main():
     if "--run-live" in sys.argv:
         log(CARD.strip("\n"))
         log("\n  [真麦座舱] 对着麦说，喊「电脑」唤醒；Ctrl+C 退出。\n")
+        log("  （演示默认关声纹 --no-vp：自己的声音不会被误判成“不是主人”；正式使用加回 --vp）\n")
         return _launch_bridge(["--announce", "tts", "--tts-voice", "云希", "--mouth", "on",
-                               "--eyes", "on", "--watch", "on", "--vp"])
+                               "--eyes", "on", "--watch", "on", "--no-vp", "--no-log"])
     log("Freefall 语音座舱 · 全链路演示（耳/嘴/眼/手/记忆）")
     log(f"时间：{time.strftime('%Y-%m-%d %H:%M:%S')}  Python：{PY}")
     scene0()
