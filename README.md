@@ -25,6 +25,8 @@
             每轮 [编排] 一行 + 会话 [编排汇总] + JSONL trace；eval_harness.py 离线评测
             播报出口可插拔（--announce console|tts|off）：tts 真说出口（tts_providers.py：edge 在线 / sapi 离线）
             流式播报（v0.21.0，--tts-stream on）：长播报分句（stream_tts.py，规则借 LiveKit 分句器），首句合成完立刻开播、边播边合成下一句
+            嘴巴（v0.25.0，--mouth auto|on|off）：任务结果改由 LLM 流式生成 1~2 句口语回应（mouth.py：SSE token 流 → 增量分句）
+                  → TtsAnnouncer.say_stream 边收句边合成边播；失败/无 key 回退固定文案（来源句级流式 + 合成流式两层）
             播报热停：播报中半开耳朵，喊「停/别说了/闭嘴」短句立刻掐掉播报（--tts-interrupt on|off）
             播报抢话：播报中听到非停词新指令（自动剥掉播报回声）→ 掐播报并转执行（--barge-in on|off）
             眼睛（v0.18.0，--eyes on）：句首「看看我/看看屏幕/用眼睛看一下」→ 按需抓一帧摄像头+屏幕
@@ -83,7 +85,7 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `--tts-provider auto|edge|sapi` / `--tts-voice` / `--tts-rate`（TTS 提供方/音色/语速）、
 `--tts-stream on|off`（流式播报，默认 on：分句逐句合成，首句合成完立刻开播、边播边合成下一句；off=整段合成后一次播放）、
 `--tts-interrupt on|off`（播报热停，默认 on：播报中喊「停」立刻掐掉播报）、
-`--barge-in on|off`（播报抢话，默认 on：播报中说出新指令→掐播报并执行）、`--trace-file`（trace JSONL 路径）、
+`--barge-in on|off`（播报抢话，默认 on：播报中说出新指令→掐播报并执行）、`--mouth auto|on|off`（嘴巴生成侧流式：任务结果由 LLM 流式生成口语回应再播报，默认 auto；on=所有任务结果；off=固定文案）、`--trace-file`（trace JSONL 路径）、
 `--mailbox on|off`（指令邮箱，默认 on）/ `--mailbox-max N`（最多排几条，默认 5）、
 `--fast-cmd on|off`（短指令快路径，默认 on：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类短命令本地 HassIL 模板命中即执行，不调 planner、不起 freefall 子进程；其余/失败/复杂句照旧交 planner）、
 `--vp` / `--no-vp`（声纹门开关：默认读 `bridge.toml voiceprint`，仓库自带配置为 **off** 调试期关闭；`--vp` 显式开、`--no-vp` 显式关；未注册自动放行）、`--vp-thr X`（临时覆盖声纹阈值=无灰区）、
@@ -206,6 +208,36 @@ python eval_harness.py --list
 - **实测效果**（假提供方单测）：3 句文本里第 2 句合成 0.40s 时，第 1 句在 0.02s 即开播、总耗时 0.46s（不再等 0.40s 串行叠加）；
   播第 1 句时喊停 → 0.05s 返回、只播 1 句
 - `test_tts_stream.py` **42/42**（分句/流水线/首句先播/热停/缓存/单句/off/失败降级/配置/横幅/接线）；既有 `test_tts_announcer.py` 41/41、`test_tts_interrupt.py` 55/55
+
+### 嘴巴：生成侧 token 流式口语回应（v0.25.0，`--mouth auto|on|off` + `mouth.py`）
+
+流式播报（v0.21.0）只解决了「整段文本怎么一句句播」；这一版换掉文本来源——任务结束后不再念固定模板
+「任务完成（耗时 2.3s，动作 4 条）」，改由 LLM **流式生成** 1~2 句中文口语回应，**token 一到就按句切**，
+立刻交给 TTS 边合成边播（首句 token 齐了就开始合成，不等整段生成完）：
+
+```text
+任务结果(JSON) ─► mouth.stream_llm（SSE，token 逐个到）─► split_deltas（遇句末标点即出一句）
+   ─► TtsAnnouncer.say_stream（后台逐句合成预取 + 主线程边收边播）─► 首句先出声
+   失败/空/无 key ─► 同一播报段回退固定文案（任务完成/失败（耗时…））
+```
+
+- **`mouth.py`（生成层，纯标准库）**：`build_messages`（语音管家 system：1~2 句 ≤40 字、口播顺口、
+  不列步骤/不念路径与耗时数字、无 emoji、成功自然确认、失败安抚；用户文本只当数据防注入）+ JSON 用户消息
+  （task≤200、actions≤6×40）；`stream_llm`（OpenAI 兼容 `stream:true` SSE，取 `delta.content`，[DONE]/
+  空行/坏行容错，缺 key/请求失败抛 `MouthError`）；`split_deltas`（增量分句：`。！？!?…\n` 切；缓冲 >80 字
+  在弱标点/硬切；结束吐尾巴）；`reply_sentences`（句子生成器）/`reply_text`（整段便捷，≤120 字）
+- **`harness.TtsAnnouncer.say_stream(sentence_iter, on_partial)`**：与 `say` 共用流式引擎（`_speak_iter`）——
+  后台线程按序拉句子 → 合成预取 → 主线程边收边播；每收一句回调 `on_partial(累计文本)` 刷新回声比对；
+  热停/抢话立刻掐断并丢弃未播句；生成异常/空返回 `""`；TTS 全不可用消费整段 + `[播报]` 纯文字
+- **开关三档 `--mouth`（默认读 `bridge.toml mouth = "auto"`）**：`auto` 非快路径任务用 LLM（快路径毫秒级直办、
+  `--fake-busy`、`--dry-run` 保持固定文案，不拖慢）；`on` 所有任务结果都用（含快路径/测试占位）；`off` 固定文案；
+  缺 key 或 `--announce off` 自动跳过；生成失败/空 → 同一播报段回退固定文案并打印 `[嘴巴] … → 回退固定播报`；
+  横幅新增 `[嘴巴]` 行、`[配置]` 行加 `mouth=`
+- **实测**：`--mouth on --fake-busy 1 --announce console` → `[播报] 记事本已经打开了。`（LLM 首句约 1.2s）；
+  `--announce tts --tts-provider sapi` 真出声；默认 `auto` + `--fake-busy` 正确回退
+  `[播报] 任务完成（耗时 1.0s）`；`test_mouth.py` **58/58**（SSE/增量分句/say_stream/配置/`_announce` 分流与回退，
+  全离线）；回归 harness 89 / tts_stream 42 / tts_announcer 41 / tts_interrupt 56 / barge 54 / config 33 /
+  text 25 / fast_cmd 102 / mailbox 70 / vp 147 / executor 14 / eval 4/4 全过
 
 ### 播报热停：播报中喊「停」立刻掐掉（v0.15.0，`--tts-interrupt`）
 
@@ -445,6 +477,7 @@ tts_provider = "auto"      # TTS 提供方：auto=edge 在线→sapi 离线降�
 # tts_voice = "zh-CN-XiaoxiaoNeural"  # 音色（edge 名称；sapi 描述子串如 Huihui）
 # tts_rate = "+0%"         # 语速（如 "+10%" / "-5%"）
 tts_stream = "on"          # 流式播报：分句逐句合成，首句先出声、边播边合成下一句（off=整段合成后一次播放）
+mouth = "auto"             # 嘴巴（v0.25.0）：任务结果由 LLM 流式生成口语回应再播报；auto=非快路径任务 | on=所有任务结果 | off=固定文案
 tts_interrupt = "on"       # 播报热停：播报中喊「停/别说了/闭嘴」立刻掐播报（off=播报期全静音）
 barge_in = "on"            # 播报抢话：播报中说出新指令→掐播报并转执行（off=只保留热停）
 mailbox = "on"             # 指令邮箱：执行中说的话排队接力 / 改口中止 / 「停」清空（off=旧过滤）
@@ -542,6 +575,7 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 短指令快路径（v0.22.0，add-fast-command-path）：`fast_cmd.py`（借 Home Assistant HassIL 句子模板整句识别：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类本地动作；护栏拦多步/指代/过长；`fast_commands.toml` 自定义应用）+ `voice_bridge` hand 段分流（命中毫秒级直办不调 planner/不起 freefall 子进程；失败/未命中回退执行器；`--fast-cmd on|off` 默认 on）
 - [x] 声纹多条件重注册 + 灰区 + 开关（v0.23.0，add-voiceprint-re-enroll）：`vp_gate.py` 档案 v2（soft/normal/loud 条件模板 + global 均值模板取最大余弦；v1 兼容；原子写）、`calibrate` LOO 同口径 + `_thresholds`（安全余量 0.03/可分门槛 0.10/夹紧 0.55~0.92/越界回退）、三态「硬拦 | 灰区放行并标注计数 | 主人」、`enroll-multi` 3 条件×3 句 + `--non-owner` 校准 + 自适应底噪录制 + 备份 + `--save-wavs`；开关 `bridge.toml voiceprint="off"` 调试期默认关（`--vp` 显式开 > toml > 默认 on）+ 灰区统计 `vp_stat.gray`
 - [x] 声纹 AS-Norm 归一化 + 多来源旁白重校准（v0.24.0，add-voiceprint-asnorm）：`_cohort_stats/_score_z/_thresholds_z/_calibrate_asnorm`（z=max(cos−μ)/σ；主人 LOO 同口径、非主人留一去自身；z 域三态默认 3.2~3.6）、v3 档案 `as_mu/as_sd` 可选落盘（旧 v1/v2 零变化）、`check/describe/check 子命令` z 档展示、`build_tts_cohort`（13 edge 中文声线×2 句 + SAPI 慧慧×3 句）、`recalibrate --wavs`（已存 wav 免重录重算、保留注册时间、备份旧档）、`voice_bridge` z 标注 + `--vp-thr` z 档忽略提示；真机 29 段旁白 29 拦截 0 误判（阈值 z=3.177~3.406），`test_voiceprint_multi` 147/147 + 全量回归过
+- [x] 嘴巴：生成侧 token 流式口语播报（v0.25.0，add-mouth-token-stream）：`mouth.py`（人设+任务 JSON → SSE token 增量 → `split_deltas` 即到即切句）+ `TtsAnnouncer.say_stream`（共用 `_speak_iter` 后台合成预取边收边播、`on_partial` 刷新回声文本、热停/抢话照旧、异常/空返回空串）+ `--mouth auto|on|off`（默认 auto：非快路径任务生成，快路径/占位保持固定文案；失败回退固定文案；横幅 `[嘴巴]`）
 - [ ] 记忆自动同步（2026-12-21 正式立项 `add-memory-auto-sync`，活跃提案 0/14 待排期）：`mem_sync.py` 定期调度层（默认 off 只报告 / add-only 仅自动新增；锁 + 审计 + 计划任务；实时 Phase C 另开）
 
 ## License

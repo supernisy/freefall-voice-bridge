@@ -74,6 +74,7 @@ import eyes_watch as eyes_watch_mod  # 眼睛二期（add-eyes-presence-watch）
 import command_mailbox as mbx_mod  # 指令邮箱（add-command-mailbox）：执行中听到的话排队/改口/停止
 import mem_distill as distill_mod  # 记忆写入蒸馏（add-memory-distill）：队列 + LLM 蒸馏才写长期库
 import fast_cmd  # 短指令快路径（add-fast-command-path）：5 类确定短命令本地直办，其余回退 planner
+import mouth  # 嘴巴生成层（add-mouth-token-stream）：任务结果 LLM 流式生成口语回应 + 增量分句
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREEFFALL_DIR = os.path.join(HERE, "src-freefall")
@@ -536,10 +537,29 @@ class Bridge:
             print(f"\n  [抢话] 播报间隙听到「{cand}」→ 接续执行", flush=True)
         return cand
 
-    async def _announce(self, trace, text):
+    def _mouth_on(self, fast=False):
+        """嘴的生成侧流式开关（add-mouth-token-stream）：off / --announce off 否；
+        auto 排除快路径、测试占位（--fake-busy）与 --dry-run；on 全用；需模型 key 存在（缺 key 安静回退固定文案）。"""
+        a = getattr(self, "args", None)
+        mode = str(getattr(a, "mouth", "auto") or "auto").strip().lower()
+        if mode == "off":
+            return False
+        if str(getattr(a, "announce", "console") or "console").strip().lower() == "off":
+            return False
+        if mode != "on":
+            if fast or getattr(a, "fake_busy", 0) or getattr(a, "dry_run", False):
+                return False
+        try:
+            return bool(os.environ.get(PLANNER_KEY_ENV, ""))
+        except Exception:
+            return False
+
+    async def _announce(self, trace, text, sentence_iter=None):
         """播报阶段（broadcast，可插拔出口）：console 打印 [播报]、tts 真说出口、off 静默；记录到 trace。
         语音播报（audible）在工作线程合成+播放；期间耳朵半开（热停词掐播报、非停词新指令抢话执行，其余防回声丢弃）。
-        被打断时 broadcast 段 note 追加「·热停」或「·抢话」、不设回声尾巴。"""
+        被打断时 broadcast 段 note 追加「·热停」或「·抢话」、不设回声尾巴。
+        sentence_iter（add-mouth-token-stream）：生成侧句子流口播——TTS 出口走 say_stream 边收句边合成边播，
+        on_partial 实时刷新回声比对文本；非 TTS 出口拼整段再播；生成异常/空 → 同一播报段回退固定文案 text。"""
         spoken = ""
         with trace.stage("broadcast") as sp:
             ann = self._announcer_obj()
@@ -548,7 +568,8 @@ class Bridge:
             try:
                 if audible:
                     self._mute_until = time.time() + 30.0  # 合成+播放全程屏蔽耳朵（finally 按结果重设）
-                    self._announce_text = " ".join(str(text or "").split())[:_ANN_MSG_MAX]
+                    self._announce_text = ("" if sentence_iter is not None
+                                           else " ".join(str(text or "").split())[:_ANN_MSG_MAX])
                     self._speaking_trace = trace
                     try:
                         ann.stop_kind = None  # 新一轮播报：清上一轮的打断类型
@@ -556,10 +577,48 @@ class Bridge:
                     except Exception:
                         pass
                 try:
-                    if audible:
-                        spoken = await asyncio.to_thread(ann.say, text)
-                    else:
-                        spoken = ann.say(text)
+                    streamed = False
+                    if sentence_iter is not None:
+                        if audible and hasattr(ann, "say_stream"):
+                            def _on_partial(so_far):
+                                if getattr(self, "_speaking_trace", None) is trace:
+                                    self._announce_text = " ".join(str(so_far or "").split())[:_ANN_MSG_MAX]
+                            try:
+                                spoken = await asyncio.to_thread(ann.say_stream, sentence_iter, _on_partial)
+                            except Exception as e:
+                                print(f"  [嘴巴] 生成异常（{type(e).__name__}）→ 回退固定播报", flush=True)
+                                spoken = ""
+                            if not spoken:
+                                print("  [嘴巴] 生成结果为空 → 回退固定播报", flush=True)
+                            streamed = bool(spoken)
+                        else:
+                            try:
+                                full = await asyncio.to_thread(
+                                    lambda: "".join(str(x) for x in sentence_iter))
+                            except Exception as e:
+                                print(f"  [嘴巴] 生成异常（{type(e).__name__}）→ 回退固定播报", flush=True)
+                                full = ""
+                            full = " ".join(str(full or "").split())[:_ANN_MSG_MAX]
+                            if full:
+                                streamed = True
+                                if audible:
+                                    spoken = await asyncio.to_thread(ann.say, full)
+                                else:
+                                    spoken = ann.say(full)
+                    if sentence_iter is not None and not streamed:
+                        # 生成流失败/为空 → 固定文案回退（同一播报段；回声比对文本同步刷新）
+                        if audible:
+                            self._announce_text = " ".join(str(text or "").split())[:_ANN_MSG_MAX]
+                        if not spoken:
+                            if audible:
+                                spoken = await asyncio.to_thread(ann.say, text)
+                            else:
+                                spoken = ann.say(text)
+                    elif sentence_iter is None:
+                        if audible:
+                            spoken = await asyncio.to_thread(ann.say, text)
+                        else:
+                            spoken = ann.say(text)
                 finally:
                     if audible:
                         # 打断类型记在本轮 trace 上（_hot_stop_try/_barge_in_try 在 stop() 前写入）：
@@ -1288,7 +1347,14 @@ class Bridge:
                 # 播报段：任务结果说给用户听（console 打印 / off 静默）
                 msg = (f"任务完成（耗时 {elapsed:.1f}s{'，动作 ' + str(len(acts)) + ' 条' if acts else ''}）"
                        if ok_task else f"任务失败（退出码 {rc}，耗时 {elapsed:.1f}s）")
-                await self._announce(trace, msg)
+                if self._mouth_on(fast_hit is not None):
+                    # 嘴：生成侧 token 流（add-mouth-token-stream）——LLM 流式口语回应，失败回退固定 msg
+                    sents = mouth.reply_sentences(
+                        cleaned, ok_task, elapsed, acts,
+                        model=PLANNER_MODEL, base_url=PLANNER_BASE_URL, key_env=PLANNER_KEY_ENV)
+                    await self._announce(trace, msg, sentence_iter=sents)
+                else:
+                    await self._announce(trace, msg)
                 # 落档段：会话工作记忆 + 座舱 L3 经历
                 with trace.stage("persist") as psp:
                     pnotes = []
@@ -1490,6 +1556,7 @@ class Bridge:
                       flush=True)
         except Exception:
             pass
+        print(f"[嘴巴] {mouth.describe(getattr(self.args, 'mouth', 'auto'))}", flush=True)
         if getattr(self.args, "eyes", "off") == "on":
             print(f"[眼睛] 开：句首说「看看我 / 看看屏幕 / 用眼睛看一下」→ 摄像头(设备 "
                   f"{getattr(self.args, 'eyes_camera', 0)}) + 屏幕截图送视觉问答"
@@ -2143,6 +2210,14 @@ def apply_settings(args, cfg):
     if fcv is None:
         fcv = cfg.get("fast_cmd", "on")
     args.fast_cmd = "off" if str(fcv).strip().lower() in ("off", "false", "0", "no", "关") else "on"
+    # 嘴巴（add-mouth-token-stream）：生成侧 token 流式口语回应 auto|on|off（默认 auto）
+    mv = getattr(args, "mouth", None)
+    if mv is None:
+        mv = cfg.get("mouth", "auto")
+    mv = str(mv).strip().lower()
+    if mv not in ("auto", "on", "off"):
+        mv = "auto"
+    args.mouth = mv
     # 声纹门（add-voiceprint-re-enroll）：CLI --vp/--no-vp（None=未指定）> bridge.toml voiceprint > 内置默认 on
     vpv = getattr(args, "vp", None)
     if vpv is None:
@@ -2187,6 +2262,7 @@ def apply_settings(args, cfg):
             "eyes_context": args.eyes_context,
             "mailbox": args.mailbox, "mailbox_max": args.mailbox_max,
             "fast_cmd": args.fast_cmd,
+            "mouth": args.mouth,
             "vp": "on" if args.vp else "off",
             "mem_distill": args.mem_distill, "distill_batch": args.distill_batch,
             "distill_queue": args.distill_queue}
@@ -2268,6 +2344,9 @@ def main():
                     help="播报热停(默认 bridge.toml 或 on)：播报时喊「停/别说了/闭嘴」立刻掐掉播报；off 关闭")
     ap.add_argument("--barge-in", choices=("on", "off"), default=None,
                     help="播报中抢话(默认 bridge.toml 或 on)：TTS 播报时说出新指令→打断播报并执行；off 只保留热停")
+    ap.add_argument("--mouth", choices=("auto", "on", "off"), default=None,
+                    help="嘴巴生成侧流式(默认 bridge.toml 或 auto)：auto=非快路径任务结果由 LLM 流式生成"
+                         "口语回应再播报(token 一到即分句合成)；on=所有任务结果；off=固定文案")
     ap.add_argument("--eyes", choices=("on", "off"), default=None,
                     help="眼睛(默认 bridge.toml 或 off)：on 时句首说「看看我/看看屏幕/用眼睛看一下」→ 抓一帧摄像头(+屏幕)视觉问答并播报")
     ap.add_argument("--eyes-camera", type=int, default=None, help="摄像头设备号(默认 bridge.toml 或 0)")
@@ -2324,7 +2403,7 @@ def main():
               f"vad_thr={eff['vad_thr']} kws={eff['kws']} roi={eff['roi']} mem={eff['mem']} "
               f"asr={eff['asr']} planner={eff['planner_model']} "
               f"workmem={eff['workmem']}({eff['workmem_turns']}轮/{eff['workmem_ttl']:.0f}s) "
-              f"executor={eff['executor']} fast_cmd={eff['fast_cmd']} vp={eff['vp']} harness={eff['harness']} announce={ann_disp} "
+              f"executor={eff['executor']} fast_cmd={eff['fast_cmd']} mouth={eff['mouth']} vp={eff['vp']} harness={eff['harness']} announce={ann_disp} "
               f"eyes={eff['eyes']} watch={eff['watch']} ctx={eff['eyes_context']} "
               f"mailbox={eff['mailbox']}(max{eff['mailbox_max']}) "
               f"distill={eff['mem_distill']}({eff['distill_batch']}条/批) 停止词={eff['stop_words']}个", flush=True)

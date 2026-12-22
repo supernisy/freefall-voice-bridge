@@ -432,28 +432,35 @@ class TtsAnnouncer:
                 errs.append(f"{getattr(prov, 'name', '?')}: {type(e).__name__}: {e}")
         return None, errs, synth_ms
 
-    def say(self, text):
-        """播报一句（流式：分句 → 后台线程逐句合成/预取 → 主线程边收边播）。
-
-        首句合成完立刻播放，播第 N 句时后台已合成第 N+1 句；`stream=False` 或整段只有一句时
-        等价于旧的整段合成播放。热停/抢话（stop）立刻掐断当前句并丢弃未播句。返回截断后的文本。"""
-        msg = _short(text, MSG_MAX)
-        if not msg:
-            return ""
-        if self.echo:
-            try:
-                self._echo(f"  [播报] {msg}")
-            except Exception:
-                pass
+    def _speak_iter(self, sents_iter, on_partial=None, echo_done=False):
+        """逐句流式播报引擎（say / say_stream 共用）：
+        后台线程按序取句（列表或可阻塞生成流）→ 逐句合成预取 → 主线程边收边播；
+        首句合成完立刻播，播第 N 句时后台已在取/合成第 N+1 句。热停/抢话（stop）立刻
+        掐当前句、丢弃未播句。返回累计收到的文本（截 MSG_MAX）；内部不向调用方抛异常。"""
         chain = self._resolve()
         if not chain:
+            parts = []
+            try:
+                for s in sents_iter:
+                    parts.append(str(s))
+                    if on_partial is not None:
+                        try:
+                            on_partial("".join(parts))
+                        except Exception:
+                            pass
+            except Exception as e:
+                print(f"  [嘴巴] 生成文本流异常（{type(e).__name__}）→ 仅文字播报", flush=True)
+            self.last_sentences = len(parts)
+            full = _short("".join(parts), MSG_MAX)
+            if full and echo_done and self.echo:
+                try:
+                    self._echo(f"  [播报] {full}")
+                except Exception:
+                    pass
             if not self._warned:
                 self._warned = True
                 print(f"  [TTS] 不可用（{self.last_error or '无可用提供方'}）→ 仅文字播报", flush=True)
-            return msg
-        sents = split_sentences(msg) if self.stream else [msg]
-        if not sents:
-            sents = [msg]
+            return full
         self._gen += 1
         my_gen = self._gen
         self.interrupted = False
@@ -462,17 +469,29 @@ class TtsAnnouncer:
         self.speaking = True            # 合成期 + 播放期都算「在播」：期间热停可掐
         self.last_synth_ms = 0.0
         self.last_play_ms = 0.0
-        self.last_sentences = len(sents)
+        self.last_sentences = 0
         touched = False                 # 尝试过播放（成功或被设备拒）→ 保留播后回声尾巴
         q = queue.Queue()
+        got = []                        # 已收到的句子（按序；生成线程写）
 
         def _worker():
             try:
-                for idx, s in enumerate(sents):
+                for idx, s in enumerate(sents_iter):
                     if ev.is_set():
                         break
+                    s = str(s)
+                    got.append(s)
+                    self.last_sentences = idx + 1
+                    if on_partial is not None:
+                        try:
+                            on_partial("".join(got))
+                        except Exception:
+                            pass
                     clip, errs, sms = self._synth_sentence(s, chain)
                     q.put((idx, s, clip, errs, sms))
+            except Exception as e:
+                self.last_error = f"生成文本流异常: {type(e).__name__}: {e}"[:200]
+                print(f"  [嘴巴] 生成文本流异常（{type(e).__name__}）→ 仅文字播报", flush=True)
             finally:
                 q.put(None)
 
@@ -514,7 +533,13 @@ class TtsAnnouncer:
                 if ev.is_set():
                     self.interrupted = True
                     break
-            return msg
+            full = _short("".join(got), MSG_MAX)
+            if echo_done and full and self.echo:
+                try:
+                    self._echo(f"  [播报] {full}")
+                except Exception:
+                    pass
+            return full
         finally:
             ev.set()           # 通知预取线程收工（正常播完/被打断都收尾）
             if self._gen == my_gen:   # 已有新一轮播报接管 → 不动它的状态
@@ -523,6 +548,33 @@ class TtsAnnouncer:
                     self.speak_until = 0.0        # 已掐断：没有尾巴，耳朵立刻恢复
                 elif touched:
                     self.speak_until = time.time() + self.tail_sec
+
+    def say(self, text):
+        """播报一句（流式：分句 → 后台线程逐句合成/预取 → 主线程边收边播）。
+
+        首句合成完立刻播放，播第 N 句时后台已合成第 N+1 句；`stream=False` 或整段只有一句时
+        等价于旧的整段合成播放。热停/抢话（stop）立刻掐断当前句并丢弃未播句。返回截断后的文本。"""
+        msg = _short(text, MSG_MAX)
+        if not msg:
+            return ""
+        if self.echo:
+            try:
+                self._echo(f"  [播报] {msg}")
+            except Exception:
+                pass
+        sents = split_sentences(msg) if self.stream else [msg]
+        if not sents:
+            sents = [msg]
+        self._speak_iter(iter(sents))
+        return msg
+
+    def say_stream(self, sentence_iter, on_partial=None):
+        """生成侧句子流播报（add-mouth-token-stream，v0.25.0）：边收句 → 边合成 → 边播。
+
+        sentence_iter 可为阻塞生成器（LLM token 流按句切好）；on_partial(累计文本) 每收一句回调
+        （语音层据此实时更新回声比对文本）；结束时打印一次 `[播报] 全文`。
+        返回累计收到的文本；生成异常/空返回 ""（由桥回退固定文案），不向调用方抛异常。"""
+        return self._speak_iter(sentence_iter, on_partial=on_partial, echo_done=True)
 
 
 ANNOUNCERS = {"console": ConsoleAnnouncer(), "off": OffAnnouncer()}

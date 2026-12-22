@@ -34,3 +34,6 @@ mem_*.mp3
 # 声纹录制 wav/复核产物（隐私，不进仓库；档案在 ~/.freefall-bridge）
 voiceprint_enroll/
 ENROLL-VP.bat
+
+# openspec 归档过程锁（临时文件，勿入库）
+.openspec-archive.lock
