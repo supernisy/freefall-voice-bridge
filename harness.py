@@ -326,7 +326,11 @@ class TtsAnnouncer:
     def __init__(self, provider=None, voice=None, rate=None, player=None, echo=True,
                  echo_fn=None, tail_sec=ECHO_TAIL_SEC, stream=True):
         self.provider_name = str(provider or "auto").strip().lower() or "auto"
-        self.voice = voice or None
+        try:
+            import tts_voices
+            self.voice = tts_voices.resolve_voice(voice) or None
+        except Exception:
+            self.voice = voice or None
         self.rate = rate or None
         self.echo = bool(echo)
         self._echo = echo_fn or (lambda s: print(s, flush=True))
@@ -369,7 +373,12 @@ class TtsAnnouncer:
         if not chain:
             return f"未就绪（{self.last_error or '无可用提供方'}）→ 仅文字播报"
         names = "+".join(getattr(p, "name", "?") for p in chain)
-        return f"{names}（{self.provider_name}；失败自动降级）"
+        try:
+            import tts_voices
+            vl = tts_voices.voice_label(self.voice) if self.voice else "默认"
+        except Exception:
+            vl = self.voice or "默认"
+        return f"{names}（{self.provider_name}，音色 {vl}；失败自动降级）"
 
     def in_speech(self):
         """是否正在出声（含播后尾巴）：语音层据此静默耳朵防回声。"""

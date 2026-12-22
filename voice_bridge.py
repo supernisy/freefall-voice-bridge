@@ -75,6 +75,7 @@ import command_mailbox as mbx_mod  # 指令邮箱（add-command-mailbox）：执
 import mem_distill as distill_mod  # 记忆写入蒸馏（add-memory-distill）：队列 + LLM 蒸馏才写长期库
 import fast_cmd  # 短指令快路径（add-fast-command-path）：5 类确定短命令本地直办，其余回退 planner
 import mouth  # 嘴巴生成层（add-mouth-token-stream）：任务结果 LLM 流式生成口语回应 + 增量分句
+import echo_guard as echo_guard_mod  # 人机同说区分 / 防自循环回声防火墙（add-echo-guard）
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREEFFALL_DIR = os.path.join(HERE, "src-freefall")
@@ -364,6 +365,9 @@ class Bridge:
         self._swallow_until = 0.0    # 热停后的吞句窗截止（吞掉「停一下」残余转写，防回灌闸门）
         self._overhear_text = ""     # 播报中听到的当前句文本（抢话候选，add-voice-barge-in）
         self._overhear_t = 0.0       # 上述文本最后更新时间（静默兜底用）
+        self._echo_guard = None      # 播报文本账本（add-echo-guard：拼音级回声/双讲判定，惰性建）
+        self._echo_block_logged = False   # 本轮已打印过 [回声拦截]
+        self._echo_replace_logged = False  # 本轮已打印过 [双讲]（播后剥离）
         self._init_harness()
 
     def _init_harness(self):
@@ -416,6 +420,61 @@ class Bridge:
                 return False
         return False
 
+    def _echo_guard_obj(self):
+        """播报文本账本（add-echo-guard）：惰性创建，兼容 __new__ 构造的测试桩。"""
+        g = getattr(self, "_echo_guard", None)
+        if g is None:
+            g = echo_guard_mod.EchoGuard()
+            self._echo_guard = g
+        return g
+
+    def _echo_verdict(self, heard):
+        """人机同说区分（add-echo-guard）：把听到的文本对照电脑最近播报的文本判定。
+
+        - 拼音级对齐（同音错字等价）→ echo / mixed（残余=人说的部分）/ human
+        - 账本 = EchoGuard 最近 TTL 内播报文本 + 当前 _announce_text（兼容旧桩/直设）
+        - 显式唤醒词前缀（且电脑最近没说过以该唤醒词开头的话）→ 一定是真人在叫我 → human
+        """
+        g = self._echo_guard_obj()
+        try:
+            texts = list(g.recent_texts())
+        except Exception:
+            texts = []
+        cur = " ".join(str(getattr(self, "_announce_text", "") or "").split())
+        if cur:
+            ncur = echo_guard_mod.normalize_text(cur)
+            if ncur and all(echo_guard_mod.normalize_text(t) != ncur for t in texts):
+                texts.append(cur)
+        ns = echo_guard_mod.normalize_text(heard)
+        if not ns:
+            return echo_guard_mod.EchoVerdict("empty", "", 0.0, 0)
+        try:
+            wakes = _wake_list(getattr(getattr(self, "args", None), "wake", None))
+        except Exception:
+            wakes = []
+        for w in sorted(wakes or (), key=len, reverse=True):
+            nw = echo_guard_mod.normalize_text(w)
+            if nw and ns.startswith(nw):
+                if not any(echo_guard_mod.normalize_text(t).startswith(nw) for t in texts):
+                    return echo_guard_mod.EchoVerdict("human", ns, 0.0, 0)
+                break
+        return echo_guard_mod.classify_texts(heard, texts)
+
+    def _echo_gate_text(self, text):
+        """播报结束后的防自循环过滤（add-echo-guard）：返回 (action, 文本)。
+
+        action: pass（放行）/ replace（剥掉电脑回声，只留人说的部分）/ drop（整句是回声或噪声）。
+        只在账本 TTL 内有播报记录时起作用；显式唤醒词已由 _echo_verdict 判 human。
+        """
+        v = self._echo_verdict(text)
+        if v.label == "echo":
+            return "drop", ""
+        if v.label == "mixed":
+            if v.coverage >= echo_guard_mod.ECHO_PURE_COVER and len(v.residual) < 2:
+                return "drop", ""
+            return ("replace", v.residual) if v.residual else ("drop", "")
+        return "pass", text
+
     def _swallow_event(self, t):
         """热停后的吞句窗：窗口内吞掉残余转写，遇 speech_started（新句）提前结束。返回 True=吞掉。"""
         su = getattr(self, "_swallow_until", 0.0) or 0.0
@@ -455,10 +514,12 @@ class Bridge:
             return None  # 播完（尾巴期）或尚未开播：没东西可掐
         if getattr(ann, "interrupted", False):
             return None  # 本句播报已被打断过：残留转写不重复触发（防同一次打断重复打印）
-        if echo_like(heard, getattr(self, "_announce_text", "") or ""):
-            return None  # 自己的播报声被听到了 → 忽略
+        verdict = self._echo_verdict(heard)
+        if verdict.label == "echo":
+            return None  # 自己的播报声被听到了 → 忽略（拼音级比对，同音错字也认）
+        target = verdict.residual if (verdict.label == "mixed" and verdict.residual) else heard
         wakes = _wake_list(getattr(getattr(self, "args", None), "wake", None))
-        hit = hot_stop_hit(heard, wakes)
+        hit = hot_stop_hit(target, wakes)
         if not hit:
             return None
         try:
@@ -504,9 +565,19 @@ class Bridge:
                 in_tail = False
             if not in_tail:
                 return None  # 不在播报/尾巴窗口：走正常闸门链路
-        residual = echo_residual(heard, getattr(self, "_announce_text", "") or "")
+        verdict = self._echo_verdict(heard)
+        if verdict.label == "echo":
+            return None  # 纯回声：忽略
+        if verdict.label == "mixed":
+            residual = verdict.residual
+        elif verdict.label == "human":
+            residual = verdict.residual or echo_guard_mod.normalize_text(heard)
+            if len(residual) <= 1:
+                return None  # 单字（「停」等）由热停路径处理，不当抢话候选
+        else:
+            return None
         if not residual:
-            return None  # 纯回声（或单字）：忽略
+            return None
         wakes = _wake_list(getattr(getattr(self, "args", None), "wake", None))
         if hot_stop_hit(residual, wakes):
             # 回声夹着停词（「已停止任务停」）→ 热停优先，不执行
@@ -515,6 +586,9 @@ class Bridge:
         cand = residual.strip(" ，,。.！!？?：:、~～")
         if len(cand) < BARGE_MIN_CHARS:
             return None
+        if verdict.label == "mixed":
+            print(f"\n  [双讲] 剥掉电脑回声（覆盖 {int(round(verdict.coverage * 100))}%）→ 人说的「{cand}」",
+                  flush=True)
         if speaking:
             try:
                 try:
@@ -570,6 +644,7 @@ class Bridge:
                     self._mute_until = time.time() + 30.0  # 合成+播放全程屏蔽耳朵（finally 按结果重设）
                     self._announce_text = ("" if sentence_iter is not None
                                            else " ".join(str(text or "").split())[:_ANN_MSG_MAX])
+                    self._echo_guard_obj().begin(self._announce_text)  # 播报账本：人机同说区分/防自循环
                     self._speaking_trace = trace
                     try:
                         ann.stop_kind = None  # 新一轮播报：清上一轮的打断类型
@@ -583,6 +658,10 @@ class Bridge:
                             def _on_partial(so_far):
                                 if getattr(self, "_speaking_trace", None) is trace:
                                     self._announce_text = " ".join(str(so_far or "").split())[:_ANN_MSG_MAX]
+                                    try:
+                                        self._echo_guard_obj().update(self._announce_text)
+                                    except Exception:
+                                        pass
                             try:
                                 spoken = await asyncio.to_thread(ann.say_stream, sentence_iter, _on_partial)
                             except Exception as e:
@@ -602,6 +681,10 @@ class Bridge:
                             if full:
                                 streamed = True
                                 if audible:
+                                    try:
+                                        self._echo_guard_obj().update(full)
+                                    except Exception:
+                                        pass
                                     spoken = await asyncio.to_thread(ann.say, full)
                                 else:
                                     spoken = ann.say(full)
@@ -609,6 +692,10 @@ class Bridge:
                         # 生成流失败/为空 → 固定文案回退（同一播报段；回声比对文本同步刷新）
                         if audible:
                             self._announce_text = " ".join(str(text or "").split())[:_ANN_MSG_MAX]
+                            try:
+                                self._echo_guard_obj().update(self._announce_text)
+                            except Exception:
+                                pass
                         if not spoken:
                             if audible:
                                 spoken = await asyncio.to_thread(ann.say, text)
@@ -629,6 +716,10 @@ class Bridge:
                             kind = str(getattr(ann, "stop_kind", "") or "") or "热停"
                         if getattr(self, "_speaking_trace", None) is trace:
                             # 下一轮播报已接管（_speaking_trace 指向新轮）→ 不覆盖它的静音窗/播报文本
+                            try:
+                                self._echo_guard_obj().finish(spoken or None)
+                            except Exception:
+                                pass
                             self._announce_text = ""
                             self._speaking_trace = None
                             if interrupted:
@@ -1875,6 +1966,31 @@ class Bridge:
                         instant_t = None; instant_word = None
                         ear_start = None; last_fired_text = ""
                         continue
+                if t in ("delta", "completed"):
+                    # 播后防自循环（add-echo-guard）：静音窗结束后仍认最近播报账本（TTL 内），
+                    # 同音错字/迟到的 TTS 回声整句丢弃；「回声+人话」只留人说的部分继续走正常闸门
+                    etext = (ev.get("text") or "").strip()
+                    if etext:
+                        eact, enew = self._echo_gate_text(etext)
+                        if eact == "drop":
+                            if not getattr(self, "_echo_block_logged", False):
+                                self._echo_block_logged = True
+                                print(f"\n  [回声拦截] 听到「{_short_reason(etext, 40)}」≈ 电脑刚说过 → 丢弃（防自循环）",
+                                      flush=True)
+                            fired = False; fired_src = None; current = ""
+                            stop_pending = False
+                            instant_t = None; instant_word = None
+                            ear_start = None; last_fired_text = ""
+                            if t == "completed":
+                                after_completed = True
+                                self._echo_block_logged = False
+                                self._echo_replace_logged = False
+                            continue
+                        if eact == "replace":
+                            if not getattr(self, "_echo_replace_logged", False):
+                                self._echo_replace_logged = True
+                                print(f"\n  [双讲] 剥掉电脑回声 → 人说的「{_short_reason(enew, 40)}」", flush=True)
+                            ev = dict(ev, text=enew)
                 if os.environ.get("BRIDGE_TRACE"):
                     print(f"  [ev {time.time():.2f}] {t} {json.dumps(ev, ensure_ascii=False)[:110]}", flush=True)
                 if t == "delta":
@@ -1912,6 +2028,8 @@ class Bridge:
                 elif t == "completed":
                     d = ev.get("text") or ""
                     after_completed = True  # 之后的新 delta 属于下一句
+                    self._echo_block_logged = False
+                    self._echo_replace_logged = False
                     if d and not fired:
                         if ear_start is None:
                             ear_start = time.perf_counter()
@@ -1923,6 +2041,8 @@ class Bridge:
                     instant_t = None
                     ear_start = time.perf_counter()  # 新句开始计时（耳朵段）
                     self.tainted = self.busy  # 句子开始于任务执行期间 → 打污染标
+                    self._echo_block_logged = False
+                    self._echo_replace_logged = False
                 elif t == "speech_stopped":
                     stop_pending = True  # VAD 判定说完，进入静默判定（层1 真刹也等这个）
                 elif t == "error":
@@ -2334,7 +2454,9 @@ def main():
     ap.add_argument("--tts-provider", choices=tts_provider_names(), default=None,
                     help="TTS 提供方(默认 bridge.toml 或 auto)：auto=edge 在线→sapi 离线降级；edge=在线神经语音；sapi=Windows 离线语音")
     ap.add_argument("--tts-voice", default=None,
-                    help="TTS 音色(默认按提供方：edge=zh-CN-XiaoxiaoNeural；sapi 匹配描述子串如 Huihui/Zira)")
+                    help="TTS 音色(默认按提供方：edge=晓晓 zh-CN-XiaoxiaoNeural；sapi=慧慧 Huihui)。"
+                         "可写中文名 云希/晓晓/云扬/小蓓 等或完整 id；"
+                         "全部音色：python tts_providers.py --list-voices；试听：python voice_audition.py")
     ap.add_argument("--tts-rate", default=None,
                     help="TTS 语速(如 +10%% / -5%%，默认 0%%)")
     ap.add_argument("--tts-stream", choices=("on", "off"), default=None,

@@ -17,6 +17,8 @@
 import os
 import sys
 
+import tts_voices
+
 DEFAULT_TTS_PROVIDER = "auto"
 DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural"
 DEFAULT_TTS_RATE = "+0%"
@@ -188,14 +190,14 @@ class EdgeTtsProvider(TtsProvider):
         return True, "在线神经语音（edge-tts）"
 
     def describe(self):
-        return f"edge（在线神经语音，默认 {DEFAULT_EDGE_VOICE}）"
+        return f"edge（在线神经语音，音色 {tts_voices.voice_label(tts_voices.DEFAULT_EDGE_VOICE)}，共 {len(tts_voices.list_voices('edge'))} 个中文音色）"
 
     def synthesize(self, text, voice=None, rate=None):
         import tempfile
         text = str(text or "").strip()
         if not text:
             raise RuntimeError("空文本")
-        v = voice or DEFAULT_EDGE_VOICE
+        v = tts_voices.resolve_voice(voice) or DEFAULT_EDGE_VOICE
         r = normalize_rate(rate) or DEFAULT_TTS_RATE
         fd, path = tempfile.mkstemp(prefix="fftts-", suffix=".mp3")
         os.close(fd)
@@ -270,7 +272,7 @@ class SapiTtsProvider(TtsProvider):
             _com_uninit(com)
 
     def describe(self):
-        return "sapi（Windows 离线语音，默认中文 Huihui）"
+        return "sapi（Windows 离线语音，默认中文慧慧 Huihui；可换 Zira）"
 
     def synthesize(self, text, voice=None, rate=None):
         import tempfile
@@ -284,7 +286,7 @@ class SapiTtsProvider(TtsProvider):
         try:
             from xml.sax.saxutils import escape
             sp = self._dispatch()
-            sp.Voice = self._pick_voice(self._voices(sp), voice)
+            sp.Voice = self._pick_voice(self._voices(sp), tts_voices.resolve_voice(voice))
             r = normalize_rate(rate)
             if r:
                 pct = int(r[:-1])
@@ -373,3 +375,41 @@ def stop_playback():
         sd.stop()
     except Exception:
         pass
+
+
+def _cli(argv=None):
+    """命令行小工具：--list-voices 看全部音色；--preview 云希 直接试听一句。"""
+    import argparse
+    ap = argparse.ArgumentParser(description="TTS 音色目录 / 试听（add-tts-voice-catalog）")
+    ap.add_argument("--list-voices", action="store_true", help="列出可选音色（中文名 / id / 风格 / 示例）")
+    ap.add_argument("--provider", default="all", help="列出/试听时限定提供方：all | edge | sapi")
+    ap.add_argument("--preview", metavar="音色", default=None,
+                    help="合成并播放一句试听（接受 云希/晓晓/云扬… 或完整 voice id）")
+    ap.add_argument("--text", default="你好，我是你的电脑管家。记事本已经给你打开了，还有别的需要吗？")
+    ap.add_argument("--rate", default=None, help="语速，如 +10%% / -5%%")
+    args = ap.parse_args(argv)
+    if args.list_voices or not args.preview:
+        print(tts_voices.format_catalog(args.provider))
+        return 0
+    voice = tts_voices.resolve_voice(args.preview)
+    entry = tts_voices.entry_of(voice)
+    prov_name = "sapi" if (entry and entry.get("provider") == "sapi") else "edge"
+    chain = resolve(prov_name) or resolve("auto")
+    if not chain:
+        print(f"没有可用的 TTS 提供方（{unavailable_reason(prov_name) or '请检查 edge-tts / soundfile / SAPI'}）")
+        return 1
+    last_err = ""
+    for prov in chain:
+        try:
+            samples, sr = prov.synthesize(args.text, voice=voice, rate=args.rate)
+            print(f"[试听] 提供方={getattr(prov, 'name', '?')} 音色={tts_voices.voice_label(voice)} 时长={len(samples)/float(sr):.2f}s")
+            play_clip(samples, sr)
+            return 0
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+    print(f"[试听] 合成失败：{last_err}")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(_cli())

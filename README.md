@@ -27,6 +27,8 @@
             流式播报（v0.21.0，--tts-stream on）：长播报分句（stream_tts.py，规则借 LiveKit 分句器），首句合成完立刻开播、边播边合成下一句
             嘴巴（v0.25.0，--mouth auto|on|off）：任务结果改由 LLM 流式生成 1~2 句口语回应（mouth.py：SSE token 流 → 增量分句）
                   → TtsAnnouncer.say_stream 边收句边合成边播；失败/无 key 回退固定文案（来源句级流式 + 合成流式两层）
+            音色目录（v0.26.0，--tts-voice 云希）：tts_voices.py 内置 16 个中文音色（edge 14 / sapi 2），中文名/别名不区分大小写选音色；--list-voices 查表、voice_audition.py 生成试听页
+            人机同说区分（v0.27.0，echo_guard.py）：拼音级回声防火墙——电脑刚说过的话被麦克风听回来 → 整句丢弃（防自循环），双讲只剥回声留人话（抢话/热停不被回声盖掉）
             播报热停：播报中半开耳朵，喊「停/别说了/闭嘴」短句立刻掐掉播报（--tts-interrupt on|off）
             播报抢话：播报中听到非停词新指令（自动剥掉播报回声）→ 掐播报并转执行（--barge-in on|off）
             眼睛（v0.18.0，--eyes on）：句首「看看我/看看屏幕/用眼睛看一下」→ 按需抓一帧摄像头+屏幕
@@ -82,7 +84,7 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `--asr dashscope|local`（输入层 ASR 通道，默认 dashscope；`--asr-model` 指定本地模型）、`--realtime-model` / `--stt-model`（云端模型名）、
 `--planner-model` / `--planner-base-url` / `--planner-key-env`（规划模型切换，接新 AI 只改配置）、`--skydive-cmd`（skydive 适配器命令模板）、
 `--harness on|off`（编排打点，默认 on）、`--announce console|tts|off`（播报出口，默认 console；tts=真说出口）、
-`--tts-provider auto|edge|sapi` / `--tts-voice` / `--tts-rate`（TTS 提供方/音色/语速）、
+`--tts-provider auto|edge|sapi` / `--tts-voice 云希` / `--tts-rate`（TTS 提供方/音色/语速；音色可写中文名，见下表 16 个内置音色；查表 `python tts_providers.py --list-voices`，试听 `python voice_audition.py`）、
 `--tts-stream on|off`（流式播报，默认 on：分句逐句合成，首句合成完立刻开播、边播边合成下一句；off=整段合成后一次播放）、
 `--tts-interrupt on|off`（播报热停，默认 on：播报中喊「停」立刻掐掉播报）、
 `--barge-in on|off`（播报抢话，默认 on：播报中说出新指令→掐播报并执行）、`--mouth auto|on|off`（嘴巴生成侧流式：任务结果由 LLM 流式生成口语回应再播报，默认 auto；on=所有任务结果；off=固定文案）、`--trace-file`（trace JSONL 路径）、
@@ -174,7 +176,7 @@ python eval_harness.py --list
   |---|---|---|
   | `edge`（默认优先） | 在线神经语音 | edge-tts，默认 `zh-CN-XiaoxiaoNeural`，需网络 + `edge-tts`/`soundfile`；音质最好 |
   | `sapi`（离线保底） | Windows 本机 SAPI | Microsoft Huihui 中文桌面语音，无网络无 key，纯本机合成 |
-- **切换/调音**：`--tts-provider auto|edge|sapi`、`--tts-voice <名称/描述子串>`（edge 如 `zh-CN-XiaoyiNeural`；sapi 如 `Huihui`/`Zira`）、`--tts-rate +10%`；`bridge.toml` 同名键 `tts_provider` / `tts_voice` / `tts_rate`；优先级 命令行 > toml > 默认
+- **切换/调音**：`--tts-provider auto|edge|sapi`、`--tts-voice 云希`（v0.26.0 起可直接写中文名，也支持别名/音色 id，如 `zh-CN-YunxiNeural`、`Huihui`、`Zira`；16 个音色见下「音色目录」节）、`--tts-rate +10%`；`bridge.toml` 同名键 `tts_provider` / `tts_voice` / `tts_rate`；优先级 命令行 > toml > 默认
 - **失败不吭声就降级**：edge 断网/合成失败 → 自动试 sapi；全失败 → 打印 `[TTS] 播报失败…→ 仅文字播报`，绝不抛异常；同一句成功合成后 LRU 缓存（≤24 条），重复播报不再联网
 - **回声防护**：TTS 播报期间 + 播完 0.7s 尾巴，耳朵丢弃 ASR 事件并复位本句状态（防麦克风听到自己的播报）——语音模式下播报结束即可继续说话
 - **接新 TTS 只注册提供方**：继承 `TtsProvider` + `@register`，然后 `--tts-provider <name>`；自定义播报出口也可 `harness.register_announcer(name, factory)`
@@ -238,6 +240,54 @@ python eval_harness.py --list
   `[播报] 任务完成（耗时 1.0s）`；`test_mouth.py` **58/58**（SSE/增量分句/say_stream/配置/`_announce` 分流与回退，
   全离线）；回归 harness 89 / tts_stream 42 / tts_announcer 41 / tts_interrupt 56 / barge 54 / config 33 /
   text 25 / fast_cmd 102 / mailbox 70 / vp 147 / executor 14 / eval 4/4 全过
+
+### 音色目录：说中文名选声音 + 试听页（v0.26.0，`--tts-voice 云希` + `tts_voices.py` + `voice_audition.py`）
+
+不用背长串 `zh-CN-YunxiNeural`——内置 16 个中文音色目录，写中文名、别名或 id 都能选（不区分大小写，未知值原样透传，自定义音色不受影响）：
+
+| 提供方 | 音色（中文名 · 性别 · 风格） |
+|---|---|
+| `edge` 在线神经语音（免费无 key，需联网） | 晓晓·女 温暖自然 / 晓伊·女 活泼俏皮 / 云健·男 激情有力 / 云希·男 阳光活力 / 云夏·男 可爱萌系 / 云扬·男 新闻稳重 |
+| `edge` 方言 | 小蓓·女 东北话 / 小妮·女 陕西话 |
+| `edge` 粤语 | 晓佳·女 / 晓曼·女 / 云龙·男 |
+| `edge` 台湾国语 | 晓臻·女 / 晓雨·女 / 云哲·男 |
+| `sapi` Windows 离线语音（无网络可用） | 慧慧·女 简体中文 / Zira·女 英文 |
+
+```bash
+python tts_providers.py --list-voices               # 列出全部 16 个音色（--provider edge|sapi 只看一家）
+python tts_providers.py --preview 云希 --text "你好"  # 合成一句并播放试听
+python voice_audition.py                            # 批量合成试听页 → 打开 voice_samples/index.html 逐个点播
+python voice_bridge.py --announce tts --tts-voice 云希  # 直接指定（或 bridge.toml: tts_voice = "云希"）
+```
+
+- `tts_voices.py`：`resolve_voice`（支持 `云希` / `yunxi` / `YUNXI` / `云希的声音` / `东北话` / `新闻男声` / `英文女声` 等，去空格再试一次；未知返回原文不拦截）、`voice_label`（「云希（zh-CN-YunxiNeural）」）、`list_voices` / `format_catalog`；`tts_providers.py` 合成前先解析，`TtsAnnouncer` 启动横幅 `[TTS]` 会显示「音色 云希（zh-CN-YunxiNeural）」
+- `voice_audition.py`：每音色一张卡（audio 播放器 + 可一键复制 `--tts-voice 云希` 与 `tts_voice = "云希"`），Zira 用英文试听句；单卡失败只标原因不中断全部（打印 `[失败]`），已有音频默认跳过（`--force` 重做）；音频与 HTML 生成在 `voice_samples/`（不进仓库）
+- 实测：`voice_audition.py` **16/16** 可播；`--preview 云希` 4.61s、`--preview 慧慧` 4.41s；`test_tts_voices.py` 34/34（目录完整性/别名解析/标签/列表副本/试听页生成与转义/桥接解析/源码接线，全离线）
+
+### 人机同说区分：别把电脑自己的话当输入（v0.27.0，`echo_guard.py`）
+
+电脑播报从扬声器出来会回到麦克风，**用户又可能同时说话（双讲）**。这一版加一层纯文本的**拼音级回声防火墙**（不用音频 AEC，快、离线可单测）：
+
+```text
+电脑刚说过的话（账本，含流式 on_partial 增量，播完再保留 6s）：
+  「已经帮你打开了记事本」
+麦克风听到的（ASR 转写，允许同音错字 / 语气词 / 数字读法）：
+  「已经帮你打开了记事本」        → echo  整句回声 → 丢弃 [回声拦截]（防自循环）
+  「以经帮你打开啦记事本停」      → mixed 剥掉回声只剩「停」→ 转热停
+  「已经帮你打开了记事本打开计算器」→ mixed 只剩「打开计算器」→ [双讲] 抢话并执行
+  「打开音量」                    → human 与电脑长句只是偶然同词 → 原样放行
+  「电脑，打开记事本」            → 显式唤醒词（电脑没说过这句开头）→ 放行
+```
+
+- **为什么按拼音**：ASR 常把 `已经→以经`、`记→计` 听成同音字，句尾多一个「啦」、`1.0 秒→十秒`；按无声调拼音音节序列（`pypinyin`）对齐，同音天然等价，标点/空白忽略。没有 pypinyin 时退化逐字仍能挡整句回声
+- **只在连续 ≥2 音节匹配时才算回声**：单字「停」不会被当回声；听到侧回声覆盖 <0.4 或电脑那句被覆盖 <0.55 → 判 `human` **不剥**（防「打开音量」被电脑刚说的「记事本已经给你打开了」错剥成「音量」）
+- **账本 `EchoGuard`**：`begin/update/finish` 跟随真实播报——流式 `on_partial` 每增量更新当前句，`finish` 在播完时刷新时间，TTL 默认 **6 秒**从播完算起、最多记 6 句；固定文案/空流回退同样入账
+- **桥上的三处防线**（`voice_bridge.py`）：
+  1. **播后过滤**（主循环 `delta`/`completed` 进闸门前）：`echo` → 丢弃并打印 `[回声拦截] 听到「…」≈ 电脑刚说过 → 丢弃（防自循环）`（每轮只打一次，复位本轮状态）；`mixed` 且电脑侧覆盖 ≥85% 且残余 <2 字 → 当噪声丢弃；其余 `mixed` → 打印 `[双讲] 剥掉电脑回声 → 人说的「…」`，只用残余继续走正常闸门；`human` 原样放行
+  2. **抢话**：`_barge_in_try` 改用同一判定——纯回声/同音噪声不抢话；双讲只取人话当候选（覆盖不足不会误剥）；带唤醒词抢话照样保留
+  3. **热停**：`_hot_stop_try` 纯回声不误掐；双讲时在剥掉回声后的残余里找停词（「…给你打开了停」仍能掐掉播报）
+- **显式唤醒词豁免**：听到的话以唤醒词开头、且账本里电脑最近没说过以该唤醒词开头的话 → 一定是真人在叫它（电脑自己说过「电脑，…」时不再豁免）
+- 兼容旧路径：只设 `_announce_text` 的测试桩/直设文案也参与比对；`test_echo_guard.py` **53/53**（分词/归一化、三态、防误剥、账本流式/TTL/上限、播后各分支、双讲抢话、回声+热停、`_announce` 记账、接线断言）；回归 tts_interrupt 56 / barge 54 / mouth 58 / tts_stream 42 / tts_announcer 41 / harness 89 全过
 
 ### 播报热停：播报中喊「停」立刻掐掉（v0.15.0，`--tts-interrupt`）
 
@@ -474,7 +524,7 @@ planner_key_env = "TOKEN_PLAN_API_KEY"            # 规划模型 key 所在环�
 harness = "on"             # Harness 编排打点（off=不打印 [编排]/[编排汇总]，不写 trace）
 announce = "console"       # 播报出口（console=打印 [播报] … | tts=真说出口+打印 | off=静默）
 tts_provider = "auto"      # TTS 提供方：auto=edge 在线→sapi 离线降级 | edge | sapi
-# tts_voice = "zh-CN-XiaoxiaoNeural"  # 音色（edge 名称；sapi 描述子串如 Huihui）
+# tts_voice = "云希"        # 音色（v0.26.0：可写中文名/别名/id，16 个内置音色见 --list-voices；如 云希 / 晓晓 / 慧慧 / Zira / zh-CN-YunxiNeural）
 # tts_rate = "+0%"         # 语速（如 "+10%" / "-5%"）
 tts_stream = "on"          # 流式播报：分句逐句合成，首句先出声、边播边合成下一句（off=整段合成后一次播放）
 mouth = "auto"             # 嘴巴（v0.25.0）：任务结果由 LLM 流式生成口语回应再播报；auto=非快路径任务 | on=所有任务结果 | off=固定文案
@@ -576,6 +626,8 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 声纹多条件重注册 + 灰区 + 开关（v0.23.0，add-voiceprint-re-enroll）：`vp_gate.py` 档案 v2（soft/normal/loud 条件模板 + global 均值模板取最大余弦；v1 兼容；原子写）、`calibrate` LOO 同口径 + `_thresholds`（安全余量 0.03/可分门槛 0.10/夹紧 0.55~0.92/越界回退）、三态「硬拦 | 灰区放行并标注计数 | 主人」、`enroll-multi` 3 条件×3 句 + `--non-owner` 校准 + 自适应底噪录制 + 备份 + `--save-wavs`；开关 `bridge.toml voiceprint="off"` 调试期默认关（`--vp` 显式开 > toml > 默认 on）+ 灰区统计 `vp_stat.gray`
 - [x] 声纹 AS-Norm 归一化 + 多来源旁白重校准（v0.24.0，add-voiceprint-asnorm）：`_cohort_stats/_score_z/_thresholds_z/_calibrate_asnorm`（z=max(cos−μ)/σ；主人 LOO 同口径、非主人留一去自身；z 域三态默认 3.2~3.6）、v3 档案 `as_mu/as_sd` 可选落盘（旧 v1/v2 零变化）、`check/describe/check 子命令` z 档展示、`build_tts_cohort`（13 edge 中文声线×2 句 + SAPI 慧慧×3 句）、`recalibrate --wavs`（已存 wav 免重录重算、保留注册时间、备份旧档）、`voice_bridge` z 标注 + `--vp-thr` z 档忽略提示；真机 29 段旁白 29 拦截 0 误判（阈值 z=3.177~3.406），`test_voiceprint_multi` 147/147 + 全量回归过
 - [x] 嘴巴：生成侧 token 流式口语播报（v0.25.0，add-mouth-token-stream）：`mouth.py`（人设+任务 JSON → SSE token 增量 → `split_deltas` 即到即切句）+ `TtsAnnouncer.say_stream`（共用 `_speak_iter` 后台合成预取边收边播、`on_partial` 刷新回声文本、热停/抢话照旧、异常/空返回空串）+ `--mouth auto|on|off`（默认 auto：非快路径任务生成，快路径/占位保持固定文案；失败回退固定文案；横幅 `[嘴巴]`）
+- [x] 音色目录：中文名选声音 + 试听页（v0.26.0，add-tts-voice-catalog）：`tts_voices.py` 16 个内置音色（edge 14 中文：普通话 6/东北/陕西/粤语 3/台湾国语 3；sapi 2：慧慧/Zira）+ `resolve_voice`（中文名/别名/口语后缀/id 不区分大小写，未知原样透传）+ `voice_label`；`tts_providers.py` 合成前解析 + `--list-voices`/`--preview 音色`；`harness` 解析与 `describe` 标签；`voice_audition.py` 生成 `voice_samples/index.html` 16 卡试听页（audio + 复制命令/配置，失败不中断）
+- [x] 人机同说区分 / 防自循环回声防火墙（v0.27.0，add-echo-guard）：`echo_guard.py` 拼音级比对三态 echo/mixed/human（连续 ≥2 音节匹配块、双覆盖闸防误剥、数字刻度残余判 echo、`EchoGuard` 账本流式更新 + TTL 6s + 最多 6 句）+ `voice_bridge` 播后过滤（`[回声拦截]` drop / `[双讲]` replace / pass，唤醒词豁免）+ 双讲抢话只取人话 + 热停不误触发 + `_announce` 记账
 - [ ] 记忆自动同步（2026-12-21 正式立项 `add-memory-auto-sync`，活跃提案 0/14 待排期）：`mem_sync.py` 定期调度层（默认 off 只报告 / add-only 仅自动新增；锁 + 审计 + 计划任务；实时 Phase C 另开）
 
 ## License

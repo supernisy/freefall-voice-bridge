@@ -79,8 +79,12 @@ harness = "on"
 announce = "console"
 # TTS 提供方（--announce tts 时生效）：auto = edge 在线神经语音 → sapi 离线保底；edge / sapi 可指定
 tts_provider = "auto"
-# 语音音色（edge 如 zh-CN-XiaoxiaoNeural；sapi 匹配描述子串如 Huihui/Zira；留空自动选中文）
-# tts_voice = "zh-CN-XiaoxiaoNeural"
+# 语音音色（add-tts-voice-catalog，v0.26.0）：直接写中文名或 voice id，不区分大小写
+#   例：tts_voice = "云希"（男声·阳光）/ "晓晓"（女声·温暖）/ "云扬"（男声·新闻稳重）/ "小蓓"（东北话）
+#   edge 共 14 个中文音色（普通话 6 + 东北/陕西 2 + 粤语 3 + 台湾国语 3）；sapi 本机 2 个（慧慧/Zira）
+#   查看全部：python tts_providers.py --list-voices ；试听：python tts_providers.py --preview 云希
+#   或浏览器试听页：python voice_audition.py → voice_samples/index.html（逐个点播挑声音）
+# tts_voice = "云希"
 # 语速（如 "+10%" / "-5%"，默认 +0%；edge 直接生效，sapi 换算 -10..10 档）
 # tts_rate = "+0%"
 # 流式播报（add-streaming-tts，v0.21.0）：长播报按句切分（stream_tts.py），首句合成完立刻开播，

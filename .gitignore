@@ -37,3 +37,6 @@ ENROLL-VP.bat
 
 # openspec 归档过程锁（临时文件，勿入库）
 .openspec-archive.lock
+
+# 音色试听产物（voice_audition.py 生成，不进仓库）
+voice_samples/
