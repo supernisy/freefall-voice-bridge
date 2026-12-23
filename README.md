@@ -78,7 +78,7 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 | 刹车 | 执行中喊「停止 / 停停停 / 算了 / 取消」 | 重复字压缩匹配，立即杀进程 |
 | 任务中插话 | 执行中直接说新指令 / 改口 / 「停」 | 入**指令邮箱**排队接力；含「改成/换成/不对…」判改口（中止当前+新话插最前）；v0.33 改口续做：新任务带「原任务+改口」上下文在当前屏幕基础上继续（连续改口 >3 次降级普通排队）；「停止」清空邮箱全停；`--mailbox off` 退回旧过滤 |
 
-`VOICE-DRY.bat` 只打印会做什么不动鼠标；参数：`--wake`（换唤醒词，逗号分隔多个：`电脑,小助手`）、`--mem auto|full|off`（座舱记忆档位，默认 auto）、`--executor`（执行器适配，默认 freefall）、
+`VOICE-DRY.bat` 只打印会做什么不动鼠标；参数：`--wake`（换唤醒词，逗号分隔多个：`电脑,小助手`）、`--mem auto|full|off`（座舱记忆档位，默认 auto；v0.34 起主人画像 `[主人]` 段每轮必带：`python cabin_memory.py profile show|set 称呼=… 偏好=…`）、`--executor`（执行器适配，默认 freefall）、
 `--followup-sec`（跟进窗口）、`--stop-words`（停止词表）、`--vad-thr`（静音阈值）、`--no-vad`（关 VAD 调试）、`--wav x.wav`（离线测试）、
 `--kws on|off`（本地 KWS 唤醒门，默认 on；off 退回纯文本唤醒门）、`--kws-thr`（命中阈值，越大越严）、`--wav-mic`（离线模拟麦克风走 KWS+VAD 全链路）、
 `--roi on|off`（ROI 裁剪送视觉，默认 on）、`--workmem on|off`（会话工作记忆，默认 on；`--workmem-turns` / `--workmem-ttl`）、`--text "…"`/`--text -`（文字输入模式，跳过音频层）、
@@ -690,9 +690,10 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] skydive 升级适配器（v0.12.0，add-skydive-executor-adapter）：`SkydiveExecutor` 命令模板可配、JSONL 事件/动作摘要、缺失安全降级 127
 - [x] 发动机档位（v0.30.0，add-engine-profiles）：`--engine freefall|freefall-max|skydive` / `--list-engines` 自检 / `bridge.toml [engines.名字]` 自定义；CLI > 档位 > toml > 默认；`test_engine_profiles.py` 29/29
 - [x] 流式看屏执行器 pulse（v0.31.0，add-pulse-sense）：`--executor pulse` 后台抓帧 + 变化门控（64×40 灰度格计数，默认阈值 1 格）+ `pulse_prompt` JSON 动作循环 + `PulseActuator` ctypes 键鼠/剪贴板/DPI 感知；`--pulse-fps` / `--pulse-change-thr` / `--pulse-max-turns`；`test_pulse_sense.py` 103/103
+- [x] 主人画像常驻槽（v0.34.0，add-owner-profile-slot）：`cabin_memory.py` L0 `owner_profile.md`（原子写 ≤600B）+ `profile_text` `[主人]` 段每轮必带（独立 200B，`--mem off`/guest 不注入）+ 口述「记住我叫…/以后叫我…/我习惯…/我喜欢…/我不吃…/我对…过敏」写画像不执行不落 L3 + CLI `profile show|edit|set`；`test_owner_profile.py` 53/53
 - [x] 对话与动手一条流（v0.32.0，add-chat-act-stream）：实时对话 `desktop_task` 异步回执「收到，我开始做了」+ 后台执行 + `[任务进展]/[任务完成]/[任务失败]` 旁白口语播报（忙时排队）+ AEC 插话取消任务不再播报；`--chat-tasks async|sync`（默认 async）；`test_realtime_chat.py` 165/165
 - [x] 执行中真改口·续做（v0.33.0，add-midtask-redirect）：`command_mailbox.amend` 拼「原任务+改口+当前屏幕状态继续」；`Bridge.last_task_text`/`_redirect_count`，刹停旧任务后续做、trace `改口续做`、`[改口] 承接` 日志；连续改口 >3 次降级普通排队；`test_mailbox_redirect.py` 29/29
-- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1 `add-owner-profile-slot` 画像槽 · `add-face-identity` 人脸身份 · `add-memory-auto-sync` 自动同步；P2 `add-desktop-shell` 桌面壳 · `add-confirm-gate` 确认闸 · `add-bench-suite` 基准评测
+- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · `add-face-identity` 人脸身份 · `add-memory-auto-sync` 自动同步；P2 `add-desktop-shell` 桌面壳 · `add-confirm-gate` 确认闸 · `add-bench-suite` 基准评测
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 - [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
 - [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`

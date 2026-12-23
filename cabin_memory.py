@@ -3,6 +3,8 @@
 定位：语音桥是「电脑的座舱管家」，不是单句指令外设。记忆按归属分两库，按用途分层：
 
   座舱库 Cabin（~/.letme-remember/data-cabin，本模块唯一读写库）—— 管家的记忆，本机独立维护
+    L0 主人画像   owner_profile.md（add-owner-profile-slot，v0.34.0）独立文件 ≤600B，渲染 `[主人] …`
+                  每轮固定注入最前（独立 200B 预算，不靠召回）；口述「记住我叫/以后叫我/我习惯/我喜欢…」可写
     管家层（author 不以 import: 开头）
       L1 偏好画像   semantic   「记住，以后下载都放 D 盘」「叫我 super」等主人画像（author=user-direct）
       L2 场景技能   procedural 「工作模式 = 开 IDE + 文档」「这台机器计算器叫 calc.exe」
@@ -57,6 +59,12 @@ REMEMBER_RE = re.compile(
     r"^(?:请|麻烦)?(?:你)?(?:帮我)?(?:记住|记一下|记下来|记下)"
     r"[，,：:。.！!？?\s]*(?:以后|今后)?[，,：:。.！!？?\s]*(.+)$")
 
+# ---- L0 主人画像常驻槽（add-owner-profile-slot，v0.34.0）----
+PROFILE_MAX_BYTES = 600        # owner_profile.md 文件总量硬上限（字节）
+PROFILE_BUDGET = 200           # `[主人]` 段注入预算（独立于 MEM_BUDGET，字节）
+PROFILE_TEXT_MAX = 200         # profile_text() 单段字符上限
+PROFILE_FIELDS = ("称呼", "身份", "偏好", "习惯", "禁忌", "过敏")
+
 
 def _clean_lmr(text):
     """LMR 拒收 []{} 富格式字符（frontmatter 硬约束），一律替换成空格。"""
@@ -87,6 +95,172 @@ def ensure_cabin():
         return os.path.isdir(os.path.join(CABIN_DATA, "store"))
     except Exception:
         return False
+
+
+# ---------- L0 主人画像常驻槽（add-owner-profile-slot）：读写 / 渲染 / 口述识别 ----------
+
+_PROFILE_PREFIX_RE = re.compile(
+    r"^(?:(?:请|麻烦)?(?:你)?(?:帮我)?(?:记住|记一下|记下来|记下)"
+    r"[，,：:。.！!？?\s]*)?(?:以后|今后)?[，,：:。.！!？?\s]*")
+_PROFILE_QUESTION_MARKS = ("什么", "啥", "谁", "哪", "吗", "？", "?")
+_PROFILE_TRAILING = ("就可以了", "就行", "就好了", "就好", "吧", "啊", "呀", "哦", "啦", "了")
+_PROFILE_PATTERNS = (
+    # (槽位, 正则, 是否追加而非覆盖)
+    ("称呼", re.compile(r"^(?:叫我|称呼我(?:为|做)?|我叫)(.+)$"), False),
+    ("习惯", re.compile(r"^我(?:习惯|平时习惯|通常)(.+)$"), True),
+    ("偏好", re.compile(r"^我喜欢(.+)$"), True),
+    ("禁忌", re.compile(r"^我不喜欢(.+)$"), True),
+    ("禁忌", re.compile(r"^我(?:不吃|不能吃|忌口)(.+)$"), True),
+    ("过敏", re.compile(r"^我对(.+?)过敏$"), True),
+    ("身份", re.compile(r"^我是(.+)$"), False),
+)
+
+
+def profile_path():
+    """主人画像文件路径（独立于 LMR 库的纯 Markdown 文件）。"""
+    return os.path.join(CABIN_DATA, "owner_profile.md")
+
+
+def _profile_header():
+    return f"---\ntitle: 主人画像\nupdated: {time.strftime('%Y-%m-%d %H:%M')}\n---\n\n"
+
+
+def _render_profile_file(data):
+    body = "\n".join(f"{k}：{v}" for k, v in data.items() if v)
+    return _profile_header() + (body + "\n" if body else "")
+
+
+def load_profile():
+    """读 owner_profile.md → dict（保持槽位顺序）；文件缺失/损坏返回 {}。"""
+    try:
+        with open(profile_path(), "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return {}
+    body = text
+    m = re.match(r"^\ufeff?---\s*\r?\n.*?\r?\n---\s*\r?\n", text, re.S)
+    if m:
+        body = text[m.end():]
+    out = {}
+    for line in body.splitlines():
+        ln = line.strip().lstrip("-* ").strip()
+        if not ln or ln.startswith("#"):
+            continue
+        mm = re.match(r"^([^：:]{1,12})[：:]\s*(.+)$", ln)
+        if mm:
+            k, v = mm.group(1).strip(), mm.group(2).strip()
+            if k and v:
+                out[k] = v
+    return out
+
+
+def save_profile(data):
+    """写 owner_profile.md（原子写：同目录 tmp + os.replace；总量 ≤600 字节，超限优先削最长槽位尾部）。"""
+    src = data if isinstance(data, dict) else {}
+    clean = {}
+    for k, v in src.items():
+        kk = str(k or "").strip()
+        vv = re.sub(r"[\r\n]+", " ", str(v or "")).strip()
+        if kk and vv:
+            clean[kk] = vv
+    ordered = {k: clean[k] for k in PROFILE_FIELDS if k in clean}
+    ordered.update({k: v for k, v in clean.items() if k not in ordered})
+    txt = _render_profile_file(ordered)
+    guard = 0
+    while len(txt.encode("utf-8")) > PROFILE_MAX_BYTES and guard < 2000:
+        guard += 1
+        cand = [(len(v), k) for k, v in ordered.items() if len(v) > 1]
+        if not cand:
+            break
+        _, k = max(cand)
+        ordered[k] = ordered[k][:-1]
+        txt = _render_profile_file(ordered)
+    if len(txt.encode("utf-8")) > PROFILE_MAX_BYTES:
+        return False
+    try:
+        os.makedirs(CABIN_DATA, exist_ok=True)
+        tmp = profile_path() + f".tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(txt)
+        os.replace(tmp, profile_path())
+        return True
+    except OSError:
+        return False
+
+
+def profile_text(data=None):
+    """渲染 `[主人] 称呼：…；偏好：…` 单段（≤200 字符）；画像为空返回 ""。"""
+    d = load_profile() if data is None else dict(data or {})
+    parts = []
+    for k in PROFILE_FIELDS:
+        if d.get(k):
+            parts.append(f"{k}：{d[k]}")
+    for k, v in d.items():
+        if k not in PROFILE_FIELDS and v:
+            parts.append(f"{k}：{v}")
+    if not parts:
+        return ""
+    s = "[主人] " + "；".join(parts)
+    if len(s) > PROFILE_TEXT_MAX:
+        s = s[:PROFILE_TEXT_MAX - 1] + "…"
+    return s
+
+
+def _clean_profile_value(val):
+    v = str(val or "").strip(" ，,。.！!？?：:、\t\r\n")
+    changed = True
+    while changed and v:
+        changed = False
+        for suf in sorted(_PROFILE_TRAILING, key=len, reverse=True):
+            if v.endswith(suf) and len(v) > len(suf) + 1:
+                v = v[:-len(suf)].strip(" ，,。.！!？?：:、")
+                changed = True
+                break
+    return v
+
+
+def parse_profile_utterance(utter):
+    """口述画像识别 → (槽位, 值, 是否追加) 或 None。不命中普通指令/问句（「我叫什么名字」不算）。"""
+    raw = str(utter or "").strip()
+    if not raw:
+        return None
+    if any(x in raw for x in _PROFILE_QUESTION_MARKS):
+        return None
+    s = _PROFILE_PREFIX_RE.sub("", raw, count=1).strip(" ，,。.！!？?：:、")
+    if not s:
+        return None
+    for field, rx, append in _PROFILE_PATTERNS:
+        m = rx.match(s)
+        if not m:
+            continue
+        val = _clean_profile_value(m.group(1))
+        if len(val) < 1 or len(val) > 60:
+            return None
+        return field, val, append
+    return None
+
+
+def update_profile_from_utterance(text):
+    """「记住我叫 super / 以后叫我… / 我习惯… / 我喜欢… / 我不吃… / 我对…过敏」→ 更新画像。
+    返回 None（非画像口述）| (ok, content)。不执行任务、不写 L1/L3。"""
+    parsed = parse_profile_utterance(text)
+    if parsed is None:
+        return None
+    field, val, append = parsed
+    data = load_profile()
+    old = data.get(field, "")
+    if append and old and val not in old:
+        merged = old + "；" + val
+        data[field] = merged if len(merged) <= 80 else val
+    else:
+        data[field] = val
+    ok = save_profile(data)
+    return (ok, f"{field}：{data.get(field, val)}")
+
+
+def try_profile_remember(text):
+    """口述画像写入别名（voice_bridge 在通用「记住…」分支之前调用）；非画像返回 None。"""
+    return update_profile_from_utterance(text)
 
 
 # ---------- 分层依据：读条目文件头 author ----------
@@ -172,7 +346,7 @@ def build_memory(task, mem_mode="auto", identity="owner"):
     """构建本次任务的记忆注入文本（不含 [相关记忆] 标题，调用方拼 [本次任务]）。
     返回 (body_lines_text, meta)；任何异常返回空串（绝不卡主流程）。"""
     meta = {"mode": mem_mode, "identity": identity, "cabin": 0, "bg": 0,
-            "count": 0, "desc": ""}
+            "profile": 0, "count": 0, "desc": ""}
     try:
         if mem_mode in (None, "", "off", False) or mem_mode not in MEM_MODES:
             meta["desc"] = "已关闭"
@@ -180,6 +354,13 @@ def build_memory(task, mem_mode="auto", identity="owner"):
         if identity != "owner":
             meta["desc"] = "非主人·零注入"
             return "", meta
+        # L0 主人画像槽（add-owner-profile-slot）：每轮必带、位于最前，独立 200B 预算，不依赖召回
+        try:
+            ptxt = _truncate_utf8(profile_text(), PROFILE_BUDGET).strip()
+        except Exception:
+            ptxt = ""
+        if ptxt:
+            meta["profile"] = 1
         buckets = _recall_buckets(task)
         lines = _pack(buckets["cabin"], lambda t: TYPE_TAGS[t], CABIN_BUDGET, CABIN_LIMIT)
         meta["cabin"] = len(lines)
@@ -193,10 +374,14 @@ def build_memory(task, mem_mode="auto", identity="owner"):
                                min(BG_BUDGET, remain - 20), BG_LIMIT)
                 lines.extend(blines)
                 meta["bg"] = len(blines)
-        meta["count"] = len(lines)
-        meta["desc"] = f"座舱{meta['cabin']}" + (f"+背景{meta['bg']}" if want_bg else "")
-        body = "\n".join(lines)
-        body = _truncate_utf8(body, MEM_BUDGET - 2)
+        meta["count"] = len(lines) + (1 if ptxt else 0)
+        meta["desc"] = (("画像+" if ptxt else "") + f"座舱{meta['cabin']}"
+                        + (f"+背景{meta['bg']}" if want_bg else ""))
+        body_mem = _truncate_utf8("\n".join(lines), MEM_BUDGET - 2)
+        if ptxt and body_mem:
+            body = ptxt + "\n" + body_mem
+        else:
+            body = ptxt or body_mem
         if not body:
             return "", meta
         return body, meta
@@ -218,8 +403,11 @@ def parse_remember(utter):
 
 
 def try_remember(utter):
-    """识别「记住…」口述并写座舱库 L1（semantic, author=user-direct）。
-    返回 None（不是记住指令）| (ok, content)。"""
+    """识别「记住…」口述：先判画像口述（add-owner-profile-slot：写 L0 owner_profile，不写 L1），
+    否则写座舱库 L1（semantic, author=user-direct）。返回 None（不是记住指令）| (ok, content)。"""
+    prof = try_profile_remember(utter)
+    if prof is not None:
+        return prof
     content = parse_remember(utter)
     if content is None:
         return None
@@ -260,3 +448,68 @@ def record_task(task, ok, seconds):
         return True
     except Exception:
         return False
+
+
+# ---------- CLI：主人画像 show / edit / set（add-owner-profile-slot） ----------
+
+_PROFILE_USAGE = "用法: python cabin_memory.py profile show | edit | set 称呼=… 偏好=…"
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] in ("-h", "--help"):
+        print(_PROFILE_USAGE)
+        return 0
+    if args[0] != "profile":
+        print(_PROFILE_USAGE)
+        return 2
+    sub = args[1] if len(args) > 1 else "show"
+    if sub == "show":
+        d = load_profile()
+        if not d:
+            print(f"（主人画像为空）+ {profile_path()}")
+            return 0
+        print(profile_text(d))
+        for k, v in d.items():
+            print(f"  {k} = {v}")
+        print(f"  # 文件：{profile_path()}")
+        return 0
+    if sub == "set":
+        kv = args[2:]
+        if not kv:
+            print("用法: python cabin_memory.py profile set 称呼=super 偏好=简短回答")
+            return 2
+        data = load_profile()
+        for item in kv:
+            sep = next((s for s in ("=", "＝", ":", "：") if s in item), None)
+            if not sep:
+                print(f"参数格式应为 键=值：{item}")
+                return 2
+            k, v = item.split(sep, 1)
+            k, v = k.strip(), v.strip()
+            if not k or not v:
+                print(f"参数为空：{item}")
+                return 2
+            data[k] = v
+        ok = save_profile(data)
+        print(("已保存主人画像：" if ok else "保存失败：") + (profile_text(data) or ""))
+        return 0 if ok else 1
+    if sub == "edit":
+        if not os.path.isfile(profile_path()):
+            save_profile(load_profile())
+        p = profile_path()
+        try:
+            if os.name == "nt":
+                os.startfile(p)  # noqa: S606 - 打开系统默认编辑器
+            else:
+                subprocess.Popen([os.environ.get("EDITOR") or "vi", p])
+            print(f"已打开主人画像文件（保存后下一轮生效）：{p}")
+        except Exception:
+            print(f"请手工编辑主人画像文件（保存后下一轮生效）：{p}")
+        return 0
+    print(_PROFILE_USAGE)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -59,7 +59,8 @@ import sounddevice as sd
 from vp_gate import (load_profile, warmup as vp_warmup, check as vp_check,
                      describe_profile as vp_describe, GRAY_PREFIX as VP_GRAY_PREFIX)  # 声纹门（resemblyzer 懒加载，不拖启动）
 from cabin_memory import (build_memory as mem_build, record_task as mem_record_task,
-                          try_remember as mem_try_remember)
+                          try_remember as mem_try_remember,
+                          try_profile_remember as mem_profile_remember)  # L0 主人画像（add-owner-profile-slot）
 from session_memory import WorkingMemory, WORKMEM_TURNS, WORKMEM_TTL_SEC
 from executors import (EXECUTORS, get_executor, available as executors_available,
                        DEFAULT_PLANNER_MODEL, DEFAULT_PLANNER_BASE_URL, DEFAULT_PLANNER_KEY_ENV,
@@ -1372,6 +1373,7 @@ class Bridge:
             mem_on = self.args.mem != "off"
             # 记忆段：口述「记住…」写 L1 / 执行前召回 L1~L3(+L4) / 会话工作记忆打包
             remember_res = None
+            profile_hit = False
             mem_txt = ""
             wm_txt = ""
             env_txt = ""
@@ -1388,13 +1390,24 @@ class Bridge:
                     print(f"  [眼睛] 环境上下文注入 planner（{len(env_txt)} 字）：{_first}", flush=True)
                 if mem_on:
                     did_mem = True
-                    # 口述「记住…」：写座舱库 L1 偏好（author=user-direct），不执行桌面任务
+                    # 口述画像（add-owner-profile-slot）：优先于通用「记住…」→ 更新 L0 owner_profile，
+                    # 不执行任务、不写 L3；「记住我叫… / 以后叫我… / 我习惯… / 我喜欢… / 我不吃… / 我对…过敏」
                     try:
-                        remember_res = await asyncio.to_thread(mem_try_remember, cleaned)
+                        profile_res = await asyncio.to_thread(mem_profile_remember, cleaned)
                     except Exception:
-                        remember_res = None
-                    if remember_res is not None:
-                        msp.note = "口述记住"
+                        profile_res = None
+                    if profile_res is not None:
+                        profile_hit = True
+                        remember_res = profile_res
+                        msp.note = "口述画像"
+                    else:
+                        # 口述「记住…」：写座舱库 L1 偏好（author=user-direct），不执行桌面任务
+                        try:
+                            remember_res = await asyncio.to_thread(mem_try_remember, cleaned)
+                        except Exception:
+                            remember_res = None
+                        if remember_res is not None:
+                            msp.note = "口述记住"
                 if remember_res is None:
                     # 执行前召回：座舱库 管家层 L1~L3 + 背景底库 L4（仅主人/显式意图/full），上云前控预算，失败静默
                     if mem_on:
@@ -1431,21 +1444,39 @@ class Bridge:
             if remember_res is not None:
                 ok_r, content = remember_res
                 self.last_end = time.time()
-                if ok_r:
-                    print(f"  [记忆] 已记住偏好：{content}（座舱·L1，author=user-direct）", flush=True)
+                if profile_hit:
+                    if ok_r:
+                        print(f"  [画像] 已更新主人画像：{content}（L0 常驻槽·每轮必带）", flush=True)
+                    else:
+                        print(f"  [画像] 主人画像保存失败：{content}", flush=True)
+                    trace.set_outcome("已更新画像" if ok_r else "画像失败")
                 else:
-                    print(f"  [记忆] 记住失败：{content}（写入座舱库被拒）", flush=True)
-                trace.set_outcome("已记住偏好" if ok_r else "记住失败")
+                    if ok_r:
+                        print(f"  [记忆] 已记住偏好：{content}（座舱·L1，author=user-direct）", flush=True)
+                    else:
+                        print(f"  [记忆] 记住失败：{content}（写入座舱库被拒）", flush=True)
+                    trace.set_outcome("已记住偏好" if ok_r else "记住失败")
                 await self._announce(trace, f"记住啦：{content}" if ok_r else f"没记住：{content}")
                 print("[继续听...]", flush=True)
                 return
             parts = []
-            if env_txt:
-                parts.append(env_txt)
-            if wm_txt:
-                parts.append(wm_txt)
-            if mem_txt:
-                parts.append(f"[相关记忆]\n{mem_txt}")
+            if mem_txt.startswith("[主人]") or mem_txt.startswith("[主人]\n"):
+                # L0 主人画像（add-owner-profile-slot）：最高优先级，提到整段注入文本最前
+                _pt, _, _rest = mem_txt.partition("\n")
+                parts.append(_pt)
+                if env_txt:
+                    parts.append(env_txt)
+                if wm_txt:
+                    parts.append(wm_txt)
+                if _rest.strip():
+                    parts.append(f"[相关记忆]\n{_rest}")
+            else:
+                if env_txt:
+                    parts.append(env_txt)
+                if wm_txt:
+                    parts.append(wm_txt)
+                if mem_txt:
+                    parts.append(f"[相关记忆]\n{mem_txt}")
             if parts:
                 task_text = "\n\n".join(parts + [f"[本次任务] {cleaned}"])
             else:
