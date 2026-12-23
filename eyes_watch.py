@@ -8,6 +8,8 @@
   - AmbientContext 把状态机快照 + 最近一次观察压成一段 ≤max_chars 的 [当前环境] 文本，
     由语音桥在任务组装时注入 planner（带年龄与出处；太旧的观察不注入；不写记忆库）
   - 摄像头不可用 → 不崩、标记 available=False 状态保持；恢复后继续
+  - 人脸身份（add-face-identity）：PresenceWatcher 可接 identifier(jpeg)->(who, score)，
+    事件扩展 owner_arrive / stranger_arrive / owner_present；识别缺失/异常降级 unknown，不崩
 
 用法：
   python eyes.py watch --duration 15            # 真机看 15 秒状态变化（不联网不落盘）
@@ -56,15 +58,24 @@ class PresenceMachine:
         self.last_face_ts = None  # 最近一次检出任意人脸的时刻（含未达确认）
         self.faces = 0
         self.face_ratio = 0.0
+        # 人脸身份（add-face-identity）：unknown=未识别/无模型；owner=主人；stranger=陌生人
+        self.identity = "unknown"
+        self.identity_score = 0.0
+        self.last_identity = "unknown"
         self._pos = 0             # away 状态下连续 present 帧计数
 
-    def feed(self, present, now, faces=0, face_ratio=0.0):
-        """喂一帧判定结果；返回事件 None | "arrive" | "leave"。"""
+    def feed(self, present, now, faces=0, face_ratio=0.0, identity=None, score=0.0):
+        """喂一帧判定结果；返回事件 None | "arrive" | "leave" | "owner_arrive"
+        | "stranger_arrive" | "owner_present"。
+        identity：本帧身份 owner / stranger / unknown（不传=按 unknown，保持旧行为）。"""
         present = bool(present)
+        ident = identity if identity in ("owner", "stranger", "unknown") else "unknown"
         if present:
             self.last_face_ts = float(now)
             self.faces = int(faces or 0)
             self.face_ratio = float(face_ratio or 0.0)
+            self.identity = ident
+            self.identity_score = float(score or 0.0)
         else:
             self.faces = 0
             self.face_ratio = 0.0
@@ -77,6 +88,11 @@ class PresenceMachine:
                     self.since = float(now)
                     self.last_seen = float(now)
                     self._pos = 0
+                    self.last_identity = ident
+                    if ident == "owner":
+                        return "owner_arrive"
+                    if ident == "stranger":
+                        return "stranger_arrive"
                     return "arrive"
             else:
                 self._pos = 0
@@ -84,6 +100,11 @@ class PresenceMachine:
         # present 状态
         if present:
             self.last_seen = float(now)
+            prev = self.last_identity
+            self.last_identity = ident
+            # 已经在场时，从「陌生人」变成「认出主人」→ owner_present（主人出现在陌生人旁边/接手）
+            if prev == "stranger" and ident == "owner":
+                return "owner_present"
             return None
         if self.last_seen is None:
             self.last_seen = float(now)
@@ -91,6 +112,9 @@ class PresenceMachine:
             self.state = STATE_AWAY
             self.since = float(now)
             self._pos = 0
+            self.identity = "unknown"
+            self.identity_score = 0.0
+            self.last_identity = "unknown"
             return "leave"
         return None
 
@@ -98,7 +122,8 @@ class PresenceMachine:
         return {"state": self.state, "seen": bool(self.seen),
                 "since": self.since, "last_seen": self.last_seen,
                 "last_face_ts": self.last_face_ts,
-                "faces": int(self.faces), "face_ratio": round(float(self.face_ratio), 4)}
+                "faces": int(self.faces), "face_ratio": round(float(self.face_ratio), 4),
+                "identity": self.identity, "identity_score": round(float(self.identity_score), 4)}
 
 
 # ============================================================
@@ -114,10 +139,16 @@ class PresenceWatcher:
     def __init__(self, camera=None, camera_index=DEFAULT_CAMERA_INDEX, detector=None,
                  interval=DEFAULT_INTERVAL, leave_sec=DEFAULT_LEAVE_SEC,
                  arrive_frames=DEFAULT_ARRIVE_FRAMES, max_edge=DEFAULT_MAX_EDGE,
-                 min_ratio=DEFAULT_FACE_MIN_RATIO, on_event=None, clock=None):
+                 min_ratio=DEFAULT_FACE_MIN_RATIO, on_event=None, clock=None,
+                 identifier=None):
         self.camera = camera
         self.camera_index = int(camera_index)
         self.detector = detector
+        self.identifier = identifier     # 可选 f(jpeg)->(who, score)；None=不做身份识别（unknown）
+        self.identify_configured = callable(identifier)
+        self.identify_error = ""
+        self.identity = "unknown"
+        self.identity_score = 0.0
         self.interval = max(0.2, float(interval))
         self.max_edge = int(max_edge)
         self.min_ratio = float(min_ratio)
@@ -132,7 +163,7 @@ class PresenceWatcher:
         self.checks = 0
         self.last_check = None
         self.last_presence = None
-        self.events = []          # [{"ts", "kind", "faces", "face_ratio"}]
+        self.events = []          # [{"ts", "kind", "faces", "face_ratio", "identity", "score"}]
 
     # ---- 单次采样（不启动线程；测试/CLI 都可直接调） ----
     def run_once(self):
@@ -149,23 +180,46 @@ class PresenceWatcher:
                 self.last_check = now
             return None
         ev = None
+        ident, score = "unknown", 0.0
+        ident_err = None
+        ident_fn = self.identifier
+        if info.get("present") and callable(ident_fn):
+            try:
+                who, sc = ident_fn(jpg)
+                if who in ("owner", "stranger"):
+                    ident, score = who, float(sc or 0.0)
+                self.identify_error = ""
+            except Exception as e:
+                # 模型/依赖缺失或识别异常 → 降级为 unknown 并停用识别器（不崩、不每帧刷错）
+                ident_err = str(e) or type(e).__name__
+                ident_fn = None
+                ident, score = "unknown", 0.0
         with self._lock:
             self.available = True
             self.error = ""
             self.last_presence = info
             self.checks += 1
             self.last_check = now
+            if ident_err is not None:
+                self.identify_error = ident_err
+                self.identifier = None
+            self.identity = ident
+            self.identity_score = score
             ev = self.machine.feed(
                 bool(info.get("present")), now,
                 faces=int(info.get("faces") or 0),
-                face_ratio=float(info.get("face_ratio") or 0.0))
+                face_ratio=float(info.get("face_ratio") or 0.0),
+                identity=ident, score=score)
             if ev:
                 rec = {"ts": now, "kind": ev,
                        "faces": int(info.get("faces") or 0),
-                       "face_ratio": float(info.get("face_ratio") or 0.0)}
+                       "face_ratio": float(info.get("face_ratio") or 0.0),
+                       "identity": ident, "score": round(float(score), 4)}
                 self.events.append(rec)
                 if len(self.events) > EVENTS_KEEP:
                     del self.events[: EVENTS_KEEP // 2]
+        if ident_err is not None:
+            print(f"[眼睛] 人脸识别不可用（{ident_err}）→ 降级仅在场检测（身份 unknown）", flush=True)
         if ev and callable(self.on_event):
             try:
                 self.on_event(ev, self.snapshot(now=now))
@@ -212,6 +266,9 @@ class PresenceWatcher:
             snap.update({"available": bool(self.available), "error": self.error,
                          "interval": self.interval, "checks": int(self.checks),
                          "last_check": self.last_check,
+                         "identity": self.identity, "identity_score": round(float(self.identity_score), 4),
+                         "identify_on": bool(self.identifier is not None),
+                         "identify_error": self.identify_error,
                          "events": [dict(e) for e in self.events[-10:]]})
             return snap
 
@@ -241,12 +298,19 @@ def event_line(kind, snap):
     ts = snap.get("since")
     faces = int(snap.get("faces") or 0)
     extra = f"，人脸 {faces}" if faces else ""
+    id_tag = ""
+    if kind == "owner_arrive":
+        id_tag = "，认出主人"
+    elif kind == "stranger_arrive":
+        id_tag = "，陌生人"
+    elif kind == "owner_present":
+        id_tag = "，认出主人"
     return (f"[眼睛] {_hms(float(ts if ts is not None else time.time()))} "
-            f"状态 → {snap.get('state')}（{kind}{extra}）")
+            f"状态 → {snap.get('state')}（{kind}{extra}{id_tag}）")
 
 
 def _presence_lines(snap, now):
-    """状态机快照 → 中文描述行。"""
+    """状态机快照 → 中文描述行（含身份：主人 / 陌生人 / 未知）。"""
     lines = []
     if not snap.get("available", True):
         why = str(snap.get("error") or "未知原因")
@@ -254,9 +318,16 @@ def _presence_lines(snap, now):
         return lines
     state = snap.get("state")
     faces = int(snap.get("faces") or 0)
+    ident = snap.get("identity") or "unknown"
     if state == STATE_PRESENT:
         age = max(0.0, now - float(snap.get("last_check") or now))
-        line = f"主人在电脑前（{_age_text(age)}前检测到人脸）"
+        if ident == "owner":
+            line = f"主人在电脑前（已认出主人，{_age_text(age)}前检测到人脸）"
+        elif ident == "stranger":
+            line = (f"画面中是未识别的人（陌生人，可能不是主人；{_age_text(age)}前检测到人脸）"
+                    f"——当前按 guest 处理：不读主人画像与记忆、不主动问候")
+        else:
+            line = f"主人在电脑前（{_age_text(age)}前检测到人脸；身份未识别）"
         if faces >= 2:
             line += f"；画面里有 {faces} 张人脸，旁边可能还有别人"
         lines.append(line)
@@ -284,6 +355,7 @@ class AmbientContext:
         self.watcher = None
         self.last_look = None
         self.last_event = None
+        self.identity = "unknown"      # 最近一次状态事件时的身份（owner/stranger/unknown）
 
     def attach_watcher(self, watcher):
         """挂上状态监测器，并监听其状态翻转事件。"""
@@ -294,9 +366,11 @@ class AmbientContext:
 
             def _hook(kind, snap, _prev=prev):
                 ts = snap.get("since") if isinstance(snap, dict) else None
+                ident = (snap.get("identity") if isinstance(snap, dict) else None) or "unknown"
                 with self._lock:
                     self.last_event = {"ts": float(ts if ts is not None else self.clock()),
                                        "kind": str(kind)}
+                    self.identity = ident if ident in ("owner", "stranger") else "unknown"
                 if callable(_prev):
                     try:
                         _prev(kind, snap)
@@ -305,6 +379,24 @@ class AmbientContext:
 
             watcher.on_event = _hook
         return self
+
+    def identity_now(self):
+        """当前在场身份：owner / stranger / unknown（未挂 watcher 或非在场 → unknown）。"""
+        w = getattr(self, "watcher", None)
+        if w is None:
+            return "unknown"
+        try:
+            snap = w.snapshot()
+        except Exception:
+            return "unknown"
+        if snap.get("state") != STATE_PRESENT:
+            return "unknown"
+        ident = snap.get("identity") or "unknown"
+        return ident if ident in ("owner", "stranger") else "unknown"
+
+    def is_stranger(self):
+        """当前画面里是不是未识别的陌生人（在场且 identity=stranger）。"""
+        return self.identity_now() == "stranger"
 
     def remember_look(self, answer, frames=None, presence=None, ts=None):
         """记下最近一次视觉观察（只存文字摘要 + 来源帧 + 在场摘要 + 时间，不存图像）。"""
@@ -335,9 +427,15 @@ class AmbientContext:
             lines.extend(_presence_lines(snap, now))
         if ev and 0 <= now - float(ev.get("ts") or 0) <= self.event_fresh_sec:
             hm = _hms(ev.get("ts"))
-            if ev.get("kind") == "arrive":
-                lines.append(f"状态变化：{hm} 检测到主人回到电脑前")
-            elif ev.get("kind") == "leave":
+            kind = ev.get("kind")
+            if kind in ("arrive", "owner_arrive"):
+                who = "认出主人" if kind == "owner_arrive" else "检测到主人"
+                lines.append(f"状态变化：{hm} {who}回到电脑前")
+            elif kind == "stranger_arrive":
+                lines.append(f"状态变化：{hm} 画面中出现陌生人（按 guest：不读主人记忆、不问候）")
+            elif kind == "owner_present":
+                lines.append(f"状态变化：{hm} 认出主人（主人就在电脑前）")
+            elif kind == "leave":
                 lines.append(f"状态变化：{hm} 主人离开电脑前")
         if look:
             age = max(0.0, now - float(look.get("ts") or 0))
@@ -369,7 +467,7 @@ class AmbientContext:
 def watch_cli(duration=0.0, camera=None, camera_index=DEFAULT_CAMERA_INDEX,
               detector=None, interval=DEFAULT_INTERVAL, leave_sec=DEFAULT_LEAVE_SEC,
               arrive_frames=DEFAULT_ARRIVE_FRAMES, max_edge=DEFAULT_MAX_EDGE,
-              json_out=False):
+              json_out=False, identifier=None):
     """阻塞跑 watch：状态翻转时打印（或 JSON lines）；duration>0 秒后停止。返回事件列表。"""
     events = []
 
@@ -379,14 +477,15 @@ def watch_cli(duration=0.0, camera=None, camera_index=DEFAULT_CAMERA_INDEX,
         events.append(rec)
         if json_out:
             print(json.dumps({"event": kind, "ts": rec["ts"], "state": snap.get("state"),
-                              "faces": snap.get("faces"), "face_ratio": snap.get("face_ratio")},
+                              "faces": snap.get("faces"), "face_ratio": snap.get("face_ratio"),
+                              "identity": snap.get("identity")},
                              ensure_ascii=False), flush=True)
         else:
             print(event_line(kind, snap), flush=True)
 
     w = PresenceWatcher(camera=camera, camera_index=camera_index, detector=detector,
                         interval=interval, leave_sec=leave_sec, arrive_frames=arrive_frames,
-                        max_edge=max_edge, on_event=on_event)
+                        max_edge=max_edge, on_event=on_event, identifier=identifier)
     started = time.time()
     w.start()
     try:

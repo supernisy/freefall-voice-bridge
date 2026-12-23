@@ -416,7 +416,7 @@ def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description="眼睛：摄像头看人 + 看页面（抓一帧，不常驻不落盘）")
     sub = ap.add_subparsers(dest="cmd")
-    for name in ("check", "look", "watch"):
+    for name in ("check", "look", "watch", "enroll-face"):
         sp = sub.add_parser(name)
         sp.add_argument("--camera", type=int, default=DEFAULT_CAMERA_INDEX, help="摄像头设备号（默认 0）")
         sp.add_argument("--max-edge", type=int, default=DEFAULT_MAX_EDGE, help="摄像头帧长边上限（默认 640）")
@@ -431,16 +431,44 @@ def main(argv=None):
             sp.add_argument("--leave-sec", type=float, default=12.0, help="连续多久没脸判离开（默认 12）")
             sp.add_argument("--arrive-frames", type=int, default=2, help="连续几帧有脸判在场（默认 2）")
             sp.add_argument("--duration", type=float, default=0.0, help="跑多少秒自动退出（默认 0=Ctrl+C）")
+            sp.add_argument("--identify", choices=("auto", "on", "off"), default="auto",
+                            help="人脸身份识别（默认 auto：已注册人脸模型才启用；on/off 强制）")
+        if name == "enroll-face":
+            sp.add_argument("--who", default="owner", help="注册给谁（默认 owner）")
+            sp.add_argument("--frames", type=int, default=5, help="采集几张有脸帧（默认 5，建议 3~5）")
+            sp.add_argument("--interval", type=float, default=0.4, help="抓拍间隔秒（默认 0.4）")
+            sp.add_argument("--timeout", type=float, default=30.0, help="最长采集秒数（默认 30）")
+            sp.add_argument("--threshold", type=float, default=None, help="相似度阈值（默认 0.32）")
     args = ap.parse_args(argv)
     if args.cmd is None:
         ap.print_help()
         return 2
+    if args.cmd == "enroll-face":
+        import face_id as fid
+        res = fid.enroll_cli(who=args.who, frames_n=args.frames, camera_index=args.camera,
+                             interval=args.interval, timeout=args.timeout,
+                             threshold=args.threshold,
+                             on_progress=(None if args.json else (lambda s: print(s, flush=True))))
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
     if args.cmd == "watch":
         import eyes_watch as ew
+        identifier = None
+        if args.identify in ("auto", "on"):
+            try:
+                import face_id as fid
+                info = fid.model_info()
+                if info.get("ready"):
+                    identifier = fid.FaceIdentifier(threshold=None).identify
+                elif args.identify == "on":
+                    print(f"[眼睛] 人脸身份未启用：{info.get('reason') or '未就绪'}", flush=True)
+            except Exception as e:
+                print(f"[眼睛] 人脸身份初始化失败（{type(e).__name__}: {e}）→ 仅在场检测", flush=True)
         ew.watch_cli(duration=args.duration, camera_index=args.camera,
                      interval=args.interval, leave_sec=args.leave_sec,
                      arrive_frames=args.arrive_frames, max_edge=args.max_edge,
-                     json_out=args.json)
+                     json_out=args.json, identifier=identifier)
         return 0
     if args.cmd == "check":
         info = {"camera_index": args.camera, "opencv": False, "frame": None}

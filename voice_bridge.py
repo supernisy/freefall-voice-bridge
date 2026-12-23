@@ -74,6 +74,21 @@ from harness import (Harness, get_announcer, announce_names, ECHO_TAIL_SEC,
 from tts_providers import provider_names as tts_provider_names, normalize_rate, DEFAULT_TTS_PROVIDER
 import eyes as eyes_mod  # 眼睛（add-eyes-ambient-vision）：摄像头 + 屏幕视觉问答（cv2/PIL 懒加载）
 import eyes_watch as eyes_watch_mod  # 眼睛二期（add-eyes-presence-watch）：持续在场状态机 + 环境画面注入摘要
+import face_id as face_id_mod  # 人脸身份（add-face-identity）：SFace ONNX 本地认出主人/陌生人，缺失降级仅在场
+import threading  # 人脸身份主动行为：锁屏倒计时线程 / 问候去抖锁
+
+GREET_DEBOUNCE_SEC = 10.0   # 主人到来问候去抖（10s 内不重复问候，add-face-identity）
+
+
+def _default_lock_workstation():
+    """Windows 锁屏（LockWorkStation）；非 Windows 抛异常由调用方记录。"""
+    if os.name != "nt":
+        raise RuntimeError("仅 Windows 支持 LockWorkStation 锁屏")
+    import ctypes
+    ok = ctypes.windll.user32.LockWorkStation()
+    if not ok:
+        raise RuntimeError("LockWorkStation 返回失败")
+    return True
 import command_mailbox as mbx_mod  # 指令邮箱（add-command-mailbox）：执行中听到的话排队/改口/停止
 import mem_distill as distill_mod  # 记忆写入蒸馏（add-memory-distill）：队列 + LLM 蒸馏才写长期库
 import fast_cmd  # 短指令快路径（add-fast-command-path）：5 类确定短命令本地直办，其余回退 planner
@@ -339,6 +354,16 @@ class Bridge:
         self._vp_warm_task = None  # 声纹模型后台预热任务
         self.ambient = None        # 环境账本（add-eyes-presence-watch）：在场状态 + 最近一次视觉观察摘要
         self._watch = None         # 持续在场监测线程（PresenceWatcher；--watch on 时启动）
+        # 人脸身份（add-face-identity）：主人问候 / 离开锁屏 / 陌生人 guest
+        self._identifier = None    # 人脸识别器 f(jpeg)->(who, score)（模型未注册/依赖缺失时为 None）
+        self._greet_lock = threading.Lock()
+        self._last_greet_ts = 0.0  # 上次问候时刻（10s 去抖）
+        self.last_greet_text = ""  # 最近一次问候文本（便于测试/日志）
+        self._greet_count = 0
+        self._lock_cancel = None   # 锁屏倒计时取消信号（threading.Event）
+        self._lock_timer = None    # 锁屏倒计时线程
+        self._lock_fn = None       # 可注入锁屏函数（测试用；None→_default_lock_workstation）
+        self._lock_count = 0
         self._wav_done_t = None  # 分段喂入完成时刻（收尾退出判定）
         # VAD 状态
         self.speaking = False
@@ -1218,6 +1243,165 @@ class Bridge:
         except Exception:
             return ""
 
+    # ---- 人脸身份（add-face-identity）：问候 / 陌生人 guest / 离开锁屏 ----
+    def _greet_on(self):
+        return str(getattr(self.args, "greet", "off") or "off").strip().lower() == "on"
+
+    def _lock_on_away_sec(self):
+        try:
+            return max(0.0, float(getattr(self.args, "lock_on_away", 0) or 0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _build_face_identifier(self):
+        """构建人脸识别器；模型未注册或依赖缺失 → 返回 None（降级仅在场检测，身份 unknown）。"""
+        try:
+            info = face_id_mod.model_info()
+            if not info.get("ready"):
+                print(f"[身份] 人脸识别未启用（{info.get('reason') or '未就绪'}）→ "
+                      f"仅本地在场检测（身份 unknown）", flush=True)
+                return None
+            thr = getattr(self.args, "face_threshold", None)
+            ident = face_id_mod.FaceIdentifier(
+                threshold=(float(thr) if thr is not None else None))
+            print(f"[身份] 人脸识别已启用：{info.get('who') or 'owner'} {info.get('count')} 条特征 · "
+                  f"阈值 {ident.threshold if ident.threshold is not None else info.get('threshold')} · "
+                  f"认出主人/陌生人（全本地）", flush=True)
+            return ident.identify
+        except Exception as e:
+            print(f"[身份] 人脸识别初始化失败（{type(e).__name__}: {e}）→ 降级仅在场检测", flush=True)
+            return None
+
+    def _ambient_stranger(self):
+        try:
+            amb = getattr(self, "ambient", None)
+            return bool(amb is not None and amb.is_stranger())
+        except Exception:
+            return False
+
+    def _greet_text(self, now=None):
+        """主人回来问候语：欢迎回来 + 时段问候 + 当前时间。"""
+        now = float(time.time() if now is None else now)
+        hh = int(time.localtime(now).tm_hour)
+        if 5 <= hh < 11:
+            part = "早上好"
+        elif 11 <= hh < 13:
+            part = "中午好"
+        elif 13 <= hh < 18:
+            part = "下午好"
+        elif 18 <= hh < 23:
+            part = "晚上好"
+        else:
+            part = "夜深了"
+        return f"欢迎回来，{part}！现在是 {time.strftime('%H:%M', time.localtime(now))}。"
+
+    def _spawn_coro(self, coro):
+        """把协程调度到当前事件循环（同线程 create_task / 跨线程 run_coroutine_threadsafe）；
+        无可用事件循环返回 None（调用方负责关闭 coro 或降级）。"""
+        try:
+            loop = asyncio.get_running_loop()
+            return asyncio.ensure_future(coro)
+        except RuntimeError:
+            loop = getattr(self, "loop", None)
+            if loop is not None and loop.is_running():
+                return asyncio.run_coroutine_threadsafe(coro, loop)
+            try:
+                coro.close()
+            except Exception:
+                pass
+            return None
+
+    async def _announce_greeting(self, text):
+        """主人回来主动问候（走 _announce 播报出口 console/tts/off；可被热停/抢话规则覆盖）。"""
+        trace = self._h().begin("欢迎回来", "问候")
+        try:
+            await self._announce(trace, text)
+            trace.set_outcome("已问候")
+        except Exception:
+            trace.set_outcome("问候异常")
+        finally:
+            try:
+                self._h().finish(trace)
+            except Exception:
+                pass
+
+    def _maybe_greet(self, now=None):
+        """主人到达 → 播报一次欢迎语；10s 内不重复（返回是否真的问了）。"""
+        if not self._greet_on():
+            return False
+        now = float(time.time() if now is None else now)
+        with self._greet_lock:
+            if now - self._last_greet_ts < GREET_DEBOUNCE_SEC:
+                return False
+            self._last_greet_ts = now
+        text = self._greet_text(now)
+        self.last_greet_text = text
+        self._greet_count += 1
+        # 正在执行任务/播报时不抢音频：只打印（避免与任务播报打架）
+        busy = bool(getattr(self, "busy", False)) or getattr(self, "_speaking_trace", None) is not None
+        if busy:
+            print(f"  [问候] {text}（当前忙，仅打印不播报）", flush=True)
+            return True
+        print(f"  [问候] {text}", flush=True)
+        fut = self._spawn_coro(self._announce_greeting(text))
+        if fut is None:
+            print("  [问候] 无运行中事件循环 → 仅打印", flush=True)
+        return True
+
+    def _cancel_lock_timer(self):
+        c = getattr(self, "_lock_cancel", None)
+        self._lock_cancel = None
+        self._lock_timer = None
+        if c is not None:
+            try:
+                c.set()
+            except Exception:
+                pass
+
+    def _schedule_lock(self):
+        """离开 ≥ lock_on_away 秒后锁屏（主人回来则取消倒计时）。返回是否启动计时。"""
+        sec = self._lock_on_away_sec()
+        if sec <= 0:
+            return False
+        self._cancel_lock_timer()
+        cancel = threading.Event()
+        self._lock_cancel = cancel
+
+        def _worker():
+            if cancel.wait(sec):
+                return
+            try:
+                fn = self._lock_fn or _default_lock_workstation
+                fn()
+                self._lock_count += 1
+                print(f"  [安全] 已离开超过 {sec:g}s → 已锁屏", flush=True)
+            except Exception as e:
+                print(f"  [安全] 锁屏失败（{type(e).__name__}: {e}）", flush=True)
+
+        t = threading.Thread(target=_worker, name="eyes-lock-away", daemon=True)
+        self._lock_timer = t
+        print(f"  [安全] 主人已离开：{sec:g}s 后自动锁屏（回来即取消）", flush=True)
+        t.start()
+        return True
+
+    def _on_presence_event(self, kind, snap):
+        """观察线程回调：打印事件 + 主人问候 / 陌生人按 guest / 离开锁屏（全程不抛异常）。"""
+        try:
+            print(eyes_watch_mod.event_line(kind, snap), flush=True)
+        except Exception:
+            pass
+        try:
+            if kind in ("owner_arrive", "owner_present"):
+                self._cancel_lock_timer()
+                self._maybe_greet()
+            elif kind == "stranger_arrive":
+                self._cancel_lock_timer()
+                print("  [身份] 陌生人出现 → 按 guest 处理（不问候、不注入记忆、不写画像）", flush=True)
+            elif kind == "leave":
+                self._schedule_lock()
+        except Exception as e:
+            print(f"  [身份] 事件处理异常（{type(e).__name__}: {e}）", flush=True)
+
     def _start_watch(self):
         """启动持续在场监测（--watch on / bridge.toml watch="on"）；失败自动降级不阻断启动。"""
         if getattr(self.args, "watch", "off") != "on":
@@ -1225,6 +1409,8 @@ class Bridge:
         if getattr(self, "_watch", None) is not None:
             return True
         try:
+            ident = self._build_face_identifier()
+            self._identifier = ident
             # 状态翻转实时打印（与 eyes.py watch 同一格式），便于真机验收/演示时看到「在场↔离开」
             w = eyes_watch_mod.PresenceWatcher(
                 camera_index=int(getattr(self.args, "eyes_camera", 0) or 0),
@@ -1232,7 +1418,8 @@ class Bridge:
                 leave_sec=getattr(self.args, "watch_leave_sec", eyes_watch_mod.DEFAULT_LEAVE_SEC),
                 arrive_frames=getattr(self.args, "watch_arrive_frames",
                                       eyes_watch_mod.DEFAULT_ARRIVE_FRAMES),
-                on_event=lambda kind, snap: print(eyes_watch_mod.event_line(kind, snap), flush=True))
+                on_event=self._on_presence_event,
+                identifier=ident)
             self._ambient().attach_watcher(w)
             w.start()
             self._watch = w
@@ -1250,6 +1437,7 @@ class Bridge:
             except Exception:
                 pass
             self._watch = None
+        self._cancel_lock_timer()
 
     async def _run_eyes(self, text, trace):
         """眼睛观察分支（add-eyes-ambient-vision）：抓一帧摄像头（+屏幕）→ 本地在场 → 多模态问答 → 播报。
@@ -1371,6 +1559,12 @@ class Bridge:
                 await self._run_eyes(cleaned, trace)
                 return
             mem_on = self.args.mem != "off"
+            # 人脸身份（add-face-identity）：画面中有陌生人（未识别的人）→ 记忆按 guest 处理：
+            # 不注入 [主人] 画像 / 记忆、不写画像/偏好、不落 L3；任务本身仍可执行（声纹门另判）
+            guest_here = bool(self._ambient_stranger())
+            if guest_here:
+                identity = "guest"
+                print("  [身份] 画面中有陌生人（未识别的人）→ 本次记忆按 guest：零注入、不写画像/偏好", flush=True)
             # 记忆段：口述「记住…」写 L1 / 执行前召回 L1~L3(+L4) / 会话工作记忆打包
             remember_res = None
             profile_hit = False
@@ -1380,6 +1574,8 @@ class Bridge:
             with trace.stage("memory") as msp:
                 notes = []
                 did_mem = False
+                if guest_here:
+                    notes.append("陌生人在场·guest")
                 # 眼睛二期（add-eyes-presence-watch）：环境画面摘要（在场状态 + 最近一次视觉观察）注入 planner
                 # 独立于 --mem（不召回/不落记忆库）；未开 --eyes-context 或没有任何环境信息时为空串、零影响
                 env_txt = self._ambient_text()
@@ -1388,7 +1584,7 @@ class Bridge:
                     _lines = env_txt.splitlines()
                     _first = _lines[1][:90] if len(_lines) > 1 else env_txt[:90]
                     print(f"  [眼睛] 环境上下文注入 planner（{len(env_txt)} 字）：{_first}", flush=True)
-                if mem_on:
+                if mem_on and not guest_here:
                     did_mem = True
                     # 口述画像（add-owner-profile-slot）：优先于通用「记住…」→ 更新 L0 owner_profile，
                     # 不执行任务、不写 L3；「记住我叫… / 以后叫我… / 我习惯… / 我喜欢… / 我不吃… / 我对…过敏」
@@ -1415,7 +1611,9 @@ class Bridge:
                             mem_txt, meta = await asyncio.to_thread(mem_build, cleaned, self.args.mem, identity)
                         except Exception:
                             mem_txt, meta = "", {"count": 0, "desc": "异常降级"}
-                        if mem_txt:
+                        if guest_here:
+                            print(f"  [记忆] 陌生人在场 → 按 guest 零注入（{meta.get('desc', '')}）", flush=True)
+                        elif mem_txt:
                             print(f"  [记忆] 命中 {meta['count']} 条({meta['desc']}):", flush=True)
                             for ln in mem_txt.splitlines():
                                 print(f"    {ln[:110]}", flush=True)
@@ -1424,8 +1622,8 @@ class Bridge:
                             print(f"  [记忆] 无相关({meta.get('desc', '')})", flush=True)
                             notes.append("无相关")
                     # 会话工作记忆（add-session-working-memory）：最近几轮任务+动作摘要 → 指代锚点
-                    # 独立于 --mem 长期记忆；任何异常静默降级为空上下文
-                    if self.workmem is not None:
+                    # 独立于 --mem 长期记忆；任何异常静默降级为空上下文；陌生人在场不注入
+                    if self.workmem is not None and not guest_here:
                         try:
                             prev_turns = self.workmem.recent()
                             if prev_turns:
@@ -1549,7 +1747,7 @@ class Bridge:
                 # 落档段：会话工作记忆 + 座舱 L3 经历
                 with trace.stage("persist") as psp:
                     pnotes = []
-                    if self.workmem is not None:
+                    if self.workmem is not None and not guest_here:
                         try:
                             self.workmem.add(cleaned, ok_task, elapsed, actions=acts)
                             print(f"  [工作记忆] 已记本轮（{'成功' if ok_task else '失败'}"
@@ -1557,7 +1755,7 @@ class Bridge:
                             pnotes.append("工作记忆")
                         except Exception:
                             pass
-                    if mem_on:
+                    if mem_on and not guest_here:
                         try:
                             if await asyncio.to_thread(mem_record_task, cleaned, ok_task, elapsed):
                                 try:
@@ -1714,7 +1912,7 @@ class Bridge:
         else:
             print(f"[记忆] 档位={self.args.mem}：座舱库 管家 L1~L3 召回 / 背景底库 L4 "
                   f"{'仅显式意图查询' if self.args.mem == 'auto' else '全查'}；"
-                  f"非主人零注入（本机独立维护，不读个人库）；任务经历进蒸馏队列不直接落库", flush=True)
+                  f"非主人/陌生人在场零注入（本机独立维护，不读个人库）；任务经历进蒸馏队列不直接落库", flush=True)
             if distill_mod.enabled():
                 print(f"[记忆·蒸馏] 开：任务完成只进本地队列（{distill_mod.queue_path()}），满 "
                       f"{distill_mod.batch_size()} 条或会话结束由 LLM 蒸馏出稳定偏好/场景技能才写长期库，"
@@ -1757,6 +1955,13 @@ class Bridge:
                   f"（连续 {getattr(self.args, 'watch_arrive_frames', 2)} 帧判在场 / "
                   f"{getattr(self.args, 'watch_leave_sec', 12.0):.0f}s 无人判离开；摄像头 "
                   f"{getattr(self.args, 'eyes_camera', 0)}；不联网不落盘）", flush=True)
+            _ginfo = face_id_mod.model_info()
+            _gstat = (f"已注册（{_ginfo.get('who') or 'owner'} {_ginfo.get('count')} 条特征）"
+                      if _ginfo.get("ready") else f"降级仅在场检测（{_ginfo.get('reason')}）")
+            _lsec = self._lock_on_away_sec()
+            print(f"[身份] 人脸识别：{_gstat}；陌生人按 guest（不问候/不注记忆）；"
+                  f"主人回来问候={'开' if self._greet_on() else '关'}（--greet on）；"
+                  f"离开锁屏={'关' if _lsec <= 0 else f'{_lsec:.0f}s'}（--lock-on-away）", flush=True)
         if getattr(self, "_eyes_context_on", None) and self._eyes_context_on():
             print("[眼睛·环境注入] 开：任务前附 [当前环境]（在场状态 + 最近一次视觉观察摘要，"
                   "≤400 字，不写记忆库；--eyes-context off 关闭）", flush=True)
@@ -2686,6 +2891,25 @@ def apply_settings(args, cfg):
         evc = cfg.get("eyes_context", "auto")
     evc = str(evc).strip().lower()
     args.eyes_context = evc if evc in ("auto", "on", "off") else "auto"
+    # 人脸身份（add-face-identity）：主人回来问候 / 离开锁屏 / 阈值
+    gv = getattr(args, "greet", None)
+    if gv is None:
+        gv = cfg.get("greet", "off")
+    args.greet = "on" if str(gv).strip().lower() in ("on", "true", "1", "yes", "开") else "off"
+    la = getattr(args, "lock_on_away", None)
+    if la is None:
+        la = cfg.get("lock_on_away", 0)
+    try:
+        args.lock_on_away = max(0.0, float(la))
+    except (TypeError, ValueError):
+        args.lock_on_away = 0.0
+    ft = getattr(args, "face_threshold", None)
+    if ft is None:
+        ft = cfg.get("face_threshold", face_id_mod.DEFAULT_THRESHOLD)
+    try:
+        args.face_threshold = max(0.0, min(1.0, float(ft)))
+    except (TypeError, ValueError):
+        args.face_threshold = face_id_mod.DEFAULT_THRESHOLD
     # 指令邮箱（add-command-mailbox）：on|off 默认 on（任务执行中听到的话排队/改口，不丢话）
     mbv = getattr(args, "mailbox", None)
     if mbv is None:
@@ -2757,6 +2981,8 @@ def apply_settings(args, cfg):
             "watch_leave_sec": args.watch_leave_sec,
             "watch_arrive_frames": args.watch_arrive_frames,
             "eyes_context": args.eyes_context,
+            "greet": args.greet, "lock_on_away": args.lock_on_away,
+            "face_threshold": args.face_threshold,
             "mailbox": args.mailbox, "mailbox_max": args.mailbox_max,
             "fast_cmd": args.fast_cmd,
             "mouth": args.mouth,
@@ -2898,6 +3124,14 @@ def main():
     ap.add_argument("--eyes-context", choices=("auto", "on", "off"), default=None,
                     help="环境画面注入(默认 bridge.toml 或 auto)：把 [当前环境]（在场状态+最近一次视觉观察摘要）"
                          "附在任务前给 planner；auto=eyes 或 watch 开时注入")
+    ap.add_argument("--greet", choices=("on", "off"), default=None,
+                    help="主人回来主动问候(默认 bridge.toml 或 off)：watch on + 已注册人脸时，"
+                         "认出主人回到电脑前 → 播报「欢迎回来」+时段+当前时间（10s 去抖；陌生人/陌生人在场不问候）")
+    ap.add_argument("--lock-on-away", type=float, default=None, metavar="SEC",
+                    help="离开自动锁屏(默认 bridge.toml 或 0=关)：watch on 且连续离开超过 SEC 秒 → "
+                         "调 Windows LockWorkStation 锁屏；期间主人回来即取消")
+    ap.add_argument("--face-threshold", type=float, default=None,
+                    help="人脸识别余弦阈值(默认 bridge.toml 或 0.32；≥阈值=主人，否则陌生人)")
     ap.add_argument("--mailbox", choices=("on", "off"), default=None,
                     help="指令邮箱(默认 bridge.toml 或 on)：任务执行中听到的话排队、完成后接着执行；"
                          "含改口词→中止当前任务改做新话；说「停」清空队列；off=旧行为（执行中听到的话丢弃）")

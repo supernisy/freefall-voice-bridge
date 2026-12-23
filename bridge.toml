@@ -191,5 +191,14 @@ watch_leave_sec = 12.0
 watch_arrive_frames = 2
 # 环境画面注入（[当前环境] 段，≤400 字，不写记忆库）：auto = eyes 或 watch 开时注入 | on = 总是注入 | off = 关闭
 eyes_context = "auto"
+# 人脸身份（add-face-identity，P1-2）：watch 开启且已注册人脸（python eyes.py enroll-face）时生效
+#   认出主人 → owner_arrive / 认出陌生人 → stranger_arrive / 陌生人换成主人 → owner_present
+#   未注册人或依赖缺失自动降级为仅在场检测（身份 unknown，不报错）
+# 主人回来主动问候（默认关）：on = 认出主人回到电脑前 → 播报「欢迎回来，早上好！现在是 09:30。」（10s 去抖）
+greet = "off"
+# 离开自动锁屏（默认关 = 0）：watch 开且连续离开超过这么多秒 → 调 Windows LockWorkStation 锁屏；主人回来即取消
+lock_on_away = 0
+# 人脸识别余弦阈值（默认 0.32；score ≥ 阈值 = 主人，否则陌生人；SFace 官方对齐脸 0.363，未对齐裁剪略放宽）
+face_threshold = 0.32
 # 编排 trace JSONL 路径（可选；留空时开日志则写 <log-dir>/traces.jsonl，--no-log 不写）
 # trace_file = "logs/traces.jsonl"

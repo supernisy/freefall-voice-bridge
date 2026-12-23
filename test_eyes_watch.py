@@ -14,10 +14,13 @@ import io
 import json
 import os
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+# 隔离真实人脸模型（add-face-identity）：本文件只测在场监测，不启用真实身份识别
+os.environ["FREEFALL_FACE_DIR"] = os.path.join(tempfile.gettempdir(), "eyes-watch-test-no-face")
 
 from PIL import Image
 

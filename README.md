@@ -36,6 +36,8 @@
                   → 本地 Haar 人脸在场 + 多模态视觉问答（eyes.py；默认 off、不常驻不落盘不污染记忆）
             眼睛二期（v0.19.0，--watch on）：后台每 2s 本地人脸检测判主人在/离开（不联网不落盘）
                   → 状态变化 + 最近一次观察摘要 [当前环境] 注入 planner（--eyes-context auto|on|off）
+            人脸身份（v0.35.0，--watch on + enroll-face）：SFace ONNX 本地认出主人/陌生人（全本地）
+                  → 主人回来问候（--greet on）/ 陌生人按 guest / 离开锁屏（--lock-on-away SEC）
             指令邮箱（v0.20.0，--mailbox on）：执行中说的话排队接力；含改口词→中止当前任务+新话插最前；喊「停」清空邮箱
             短指令快路径（v0.22.0，--fast-cmd on）：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类短句
                   → HassIL 句子模板整句命中即本地直办（毫秒级，不调 planner/不起 freefall 子进程）；其余/失败回退 planner
@@ -466,6 +468,26 @@ python voice_bridge.py --watch on --eyes on   # 监测 + 按需观察（「看�
 - **隐私/成本**：watch 默认 off；on 时仅本地检测（不联网不落盘），会周期性占用摄像头（指示灯闪）；VLM 画面理解仍只在按需 `look()` 时发生（事件驱动/拉取式，不后台每帧烧钱）；选型零新 pip 包（venv 已有 opencv 4.13 Haar；mediapipe 镜像下载实测卡住已放弃，YuNet 模型 LFS 指针失败，detector 可注入留升级口）
 - `test_eyes_watch.py` **93/93**（状态机/采样/降级/线程/环境摘要/过期与截断/CLI/配置/横幅/桥注入/观察缓存/启动异常降级/翻转行实时打印；全隔离假摄像头+假 detector+假时钟）；真机 `eyes.py watch --duration 8`（本地采样 2 次无脸 → away）与 `voice_bridge.py --watch on --text - --fake-busy 1 --mem off --no-log`（注入 80 字 + trace 环境注入）通过；连续验收记录见 `眼睛二期验收记录.md`
 
+### 人脸身份：认得主人 / 陌生人 guest / 主动问候 / 离开锁屏（v0.35.0，`face_id.py` + `eyes.py enroll-face`）
+
+给眼睛加上「认人」：全本地（SFace ONNX + onnxruntime CPU，不联网），先录 3~5 张主人脸，之后持续在场监测就能分清主人与陌生人：
+
+```bash
+python eyes.py enroll-face --frames 3          # 真摄像头采 3 帧主人脸 → ~/.freefall-bridge/face_model.npz
+python face_id.py info                         # 看模型状态（谁/几条特征/阈值/SFace ONNX 是否就绪）
+python eyes.py watch --interval 2 --identify auto   # 状态变化行带身份（owner_arrive / stranger_arrive）
+python voice_bridge.py --watch on --greet on   # 主人回来主动问候；陌生人按 guest
+python voice_bridge.py --watch on --lock-on-away 300   # 连续离开 300s 自动锁屏（回来即取消）
+```
+
+- **模型与存储**：`<数据目录>/face_model.npz`（默认 `~/.freefall-bridge`，可用 `FREEFALL_FACE_DIR` 隔离；原子写 + 重录备份 `face_model.bak.npz`；每人 ≤30 条特征）；SFace ONNX 首次使用自动下载到同目录 `sface_2021dec.onnx`（38MB，`FREEFALL_FACE_MODEL` 可指定；不进仓库）
+- **识别口径**：Haar 取最大人脸 → 外扩 25% 裁剪 → 112x112 → SFace 128 维 L2 特征 → 与登记特征最大余弦相似度；`≥ 阈值（默认 0.32）= owner`，有人脸但不够像 = `stranger`，没脸 = `unknown`；`--face-threshold` / `bridge.toml face_threshold` 可调
+- **事件**：`arrive`（无身份）→ `owner_arrive`（认出主人）/ `stranger_arrive`（陌生人）/ `owner_present`（在场从陌生人换成主人）/ `leave`；状态机快照带 `identity` / `identity_score`
+- **主动行为**（需 `--watch on` + 已注册人脸）：`--greet on`（默认 off）主人到达播报「欢迎回来，早上好！现在是 09:30。」10s 去抖、忙时不抢音频、陌生人不问候；陌生人当前在场时任务记忆自动按 `guest` 零注入（不读 `[主人]`/记忆、不写画像/偏好/L3），任务照常执行；`--lock-on-away SEC`（默认 0=关）离开超时调 Windows `LockWorkStation`，主人回来或退出即取消
+- **降级**：未注册人脸 / 缺 onnxruntime / 缺 ONNX 模型 → 自动退回仅 Haar 在场检测（身份 unknown，不报错不崩，打印 `[身份] 人脸识别未启用（…）→ 仅在场检测`）
+- **隐私**：识别全在本地 CPU，不联网、不存图；只把身份标签（owner/stranger/unknown）和分数写进内存状态/事件；开监测时摄像头会被周期占用
+- `test_face_identity.py` **80/80**（假特征/假检测器/假识别器/假摄像头/隔离目录，不依赖模型文件）；真机实测：`eyes.py enroll-face --frames 3` → 新抓帧 `owner` 0.9964；`eyes.py watch --json` → `owner_arrive`；桥 `--watch on --greet on` → `[播报] 欢迎回来，夜深了！现在是 00:22。`
+
 ### 指令邮箱：执行中说的话不再只执行 A 忘了 B（v0.20.0，`command_mailbox.py` + `--mailbox on`）
 
 对标业界语音/Agent 座舱的三种语义（Queue 排队 / Steer 改口 / Cancel 取消）——以前任务执行中听到的话一律丢弃（只有停词例外），现在分三类处理：
@@ -690,10 +712,11 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] skydive 升级适配器（v0.12.0，add-skydive-executor-adapter）：`SkydiveExecutor` 命令模板可配、JSONL 事件/动作摘要、缺失安全降级 127
 - [x] 发动机档位（v0.30.0，add-engine-profiles）：`--engine freefall|freefall-max|skydive` / `--list-engines` 自检 / `bridge.toml [engines.名字]` 自定义；CLI > 档位 > toml > 默认；`test_engine_profiles.py` 29/29
 - [x] 流式看屏执行器 pulse（v0.31.0，add-pulse-sense）：`--executor pulse` 后台抓帧 + 变化门控（64×40 灰度格计数，默认阈值 1 格）+ `pulse_prompt` JSON 动作循环 + `PulseActuator` ctypes 键鼠/剪贴板/DPI 感知；`--pulse-fps` / `--pulse-change-thr` / `--pulse-max-turns`；`test_pulse_sense.py` 103/103
+- [x] 本地人脸身份 + 主动行为（v0.35.0，add-face-identity）：`face_id.py` SFace ONNX（onnxruntime，本地 128 维特征，`face_model.npz` 原子写+备份）+ `eyes.py enroll-face`；`eyes_watch` 身份事件 owner_arrive/stranger_arrive/owner_present + `AmbientContext.identity_now/is_stranger`；`--greet on` 主人回来播报（10s 去抖）、陌生人在场记忆 guest 零注入不写画像/偏好/L3、`--lock-on-away SEC` 离开锁屏（可取消）；无模型降级仅在场检测；`test_face_identity.py` 80/80
 - [x] 主人画像常驻槽（v0.34.0，add-owner-profile-slot）：`cabin_memory.py` L0 `owner_profile.md`（原子写 ≤600B）+ `profile_text` `[主人]` 段每轮必带（独立 200B，`--mem off`/guest 不注入）+ 口述「记住我叫…/以后叫我…/我习惯…/我喜欢…/我不吃…/我对…过敏」写画像不执行不落 L3 + CLI `profile show|edit|set`；`test_owner_profile.py` 53/53
 - [x] 对话与动手一条流（v0.32.0，add-chat-act-stream）：实时对话 `desktop_task` 异步回执「收到，我开始做了」+ 后台执行 + `[任务进展]/[任务完成]/[任务失败]` 旁白口语播报（忙时排队）+ AEC 插话取消任务不再播报；`--chat-tasks async|sync`（默认 async）；`test_realtime_chat.py` 165/165
 - [x] 执行中真改口·续做（v0.33.0，add-midtask-redirect）：`command_mailbox.amend` 拼「原任务+改口+当前屏幕状态继续」；`Bridge.last_task_text`/`_redirect_count`，刹停旧任务后续做、trace `改口续做`、`[改口] 承接` 日志；连续改口 >3 次降级普通排队；`test_mailbox_redirect.py` 29/29
-- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · `add-face-identity` 人脸身份 · `add-memory-auto-sync` 自动同步；P2 `add-desktop-shell` 桌面壳 · `add-confirm-gate` 确认闸 · `add-bench-suite` 基准评测
+- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · P1-2 face-identity 人脸身份 ✅ · `add-memory-auto-sync` 自动同步；P2 `add-desktop-shell` 桌面壳 · `add-confirm-gate` 确认闸 · `add-bench-suite` 基准评测
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 - [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
 - [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`
