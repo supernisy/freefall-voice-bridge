@@ -1,0 +1,17 @@
+# 记忆自动同步配置（mem_sync.py，add-memory-auto-sync）
+# 优先级：命令行显式参数 > 本文件（或 bridge.toml 的 [sync] 表）> 内置默认
+# 调度层只做「计划 + 审计」；只有 auto_apply = "add-only" 才自动执行纯新增（add），
+# 更新（update）/ 过期（outdated）/ 冲突（conflict）永不自动执行，永远留给人工。
+
+interval_min = 30          # 后台 run 循环间隔（分钟，正整数）
+directions = "both"        # p2c | c2p | both
+auto_apply = "off"         # off=只出计划与审计不写盘（默认）| add-only=只自动新增 add
+
+# 可选筛选白名单（只作用于 add/update/outdated/conflict 候选；留空=不过滤）
+# since = "2026-12-01"     # 只处理该日期及之后更新的条目（YYYY-MM-DD）
+# type = "episodic"        # episodic | semantic | procedural
+# keyword = ""             # 全文包含该关键词（不分大小写）
+
+# 静默时段（HH:MM，同时留空=不启用；跨午夜如 23:00 ~ 07:00 也支持）
+# quiet_start = "23:00"
+# quiet_end = "07:00"

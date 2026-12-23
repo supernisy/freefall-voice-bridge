@@ -9,7 +9,8 @@
 调试期先隔离，手动维系防污染；将来可在此计划层之上接定期/实时调度）。
 默认只出计划（dry-run 不写任何文件），加 --apply 才落盘：落盘前全量备份目标 store 到
 <data-dir>/carry-backup/<时间戳>/，落盘后调 mem.py rebuild 重建目标库索引。
-计划与执行分离、幂等、--json 机器可读 —— 将来接自动同步时直接复用 build_plan/apply_plan。
+计划与执行分离、幂等、--json 机器可读 —— 定期自动同步由 mem_sync.py 在 build_plan/apply_plan 之上调度；
+--apply 默认取 <sync_dir>/.lock 文件锁（与 mem_sync 共用，--no-lock 可关）。
 
 方向：
   personal-to-cabin  个人库 → 座舱库：补新进背景底库；--update 才刷新已存在的背景副本；
@@ -434,6 +435,10 @@ def _add_filters(sp):
 def _add_write(sp):
     sp.add_argument("--apply", action="store_true", help="真正落盘（默认只出计划，不写文件）")
     sp.add_argument("--no-rebuild", action="store_true", help="落盘后不调 mem.py rebuild")
+    sp.add_argument("--no-lock", action="store_true",
+                    help="落盘时不取文件锁（默认与 mem_sync 共用 <sync_dir>/.lock，保证同时只有一个写入者）")
+    sp.add_argument("--sync-dir", default=None,
+                    help="同步状态目录（锁文件所在；默认 ~/.freefall-bridge/sync 或 FREEFALL_SYNC_DIR）")
 
 
 def build_parser():
@@ -487,14 +492,35 @@ def run(argv=None):
 
     applied = None
     rc = 0
-    if a.apply:
-        if direction == "p2c" and not os.path.isdir(os.path.join(target, "store")):
-            ensure_store(target)
-        applied = apply_plan(plan, target, rebuild=not a.no_rebuild)
-        if applied.get("error"):
-            rc = 1
-        elif applied.get("rebuild") and applied["rebuild"].get("rc") not in (0, None):
-            rc = 1
+    lock_obj = None
+    if a.apply and not getattr(a, "no_lock", False):
+        # 与 mem_sync.py 共用同一把锁（add-memory-auto-sync）：同一时刻只允许一个写入者
+        try:
+            import mem_sync
+            lock_obj = mem_sync.SyncLock(sync_dir=getattr(a, "sync_dir", None))
+            if not lock_obj.acquire():
+                msg = "[锁] 另一个写入者正在运行（mem_sync 或手工 --apply）→ 本次跳过，不写任何文件"
+                if a.json:
+                    print(json.dumps({"direction": direction, "locked": True,
+                                      "applied": None, "message": msg},
+                                     ensure_ascii=False, indent=2))
+                else:
+                    print(msg)
+                return 0
+        except ImportError:
+            lock_obj = None
+    try:
+        if a.apply:
+            if direction == "p2c" and not os.path.isdir(os.path.join(target, "store")):
+                ensure_store(target)
+            applied = apply_plan(plan, target, rebuild=not a.no_rebuild)
+            if applied.get("error"):
+                rc = 1
+            elif applied.get("rebuild") and applied["rebuild"].get("rc") not in (0, None):
+                rc = 1
+    finally:
+        if lock_obj is not None:
+            lock_obj.release()
 
     if a.json:
         out = public_plan(plan)

@@ -426,8 +426,29 @@ python mem_carry.py cabin-to-personal --apply    # 座舱库 → 个人库：只
 - **隔离安全**：默认 dry-run 一条不写；`--apply` 写前全量备份目标 store 到 `<data-dir>/carry-backup/<时间戳>/`（备份失败一条不写），写后 `mem.py rebuild` 重建索引；幂等，重复跑只补缺
 - **内容比对**：忽略 `author`/`provenance` 两行比全文——原样复制时作者被规整（p2c → `import:personal-copy`；c2p → `import:cabin` + `provenance: …|cabin-carry:<原 author>`）仍判「相同」
 - **筛选**：`--since YYYY-MM-DD` / `--type episodic|semantic|procedural` / `--keyword 词`（只作用于新增/更新/冲突候选）
-- **面向将来自动同步**：`--json` 输出（`status` 概览 / 计划 `{direction, counts, items, applied}`），计划与执行分离、幂等、非交互——将来接定期/实时同步在外面加调度即可，本期不做
+- **面向将来自动同步**：`--json` 输出（`status` 概览 / 计划 `{direction, counts, items, applied}`），计划与执行分离、幂等、非交互——已由 v0.36.0 `mem_sync.py` 在计划层之上接定期调度（见上「记忆定期自动同步」）；`--apply` 默认取 `<sync_dir>/.lock` 与调度层互斥（`--no-lock` 可关）
 - `test_memory_carry.py` 82/82（计划/筛选/冲突/落盘幂等/备份失败不写/rebuild 参数/CLI；全用临时目录不碰真实库）
+
+### 记忆定期自动同步（v0.36.0，`mem_sync.py`）
+
+`mem_carry.py` 之上加了一层调度：默认只出计划 + 写审计、一个字节不写库；只有显式配置 `add-only` 才自动执行计划里的 `add`（纯新增），更新与冲突永远留给人工：
+
+```bash
+python mem_sync.py once                 # 默认 off：两方向出计划 + 写审计，不写库（--json 机器可读）
+python mem_sync.py once --auto-apply add-only   # 只自动新增 add（写前备份 + rebuild）
+python mem_sync.py run                  # 常驻循环，每 interval_min 分钟跑一轮 once
+python mem_sync.py status               # JSON：生效配置 + 最近审计摘要 + 当前差异计数
+python mem_sync.py install-task --interval-min 30   # Windows 计划任务（schtasks 每分钟调 once）
+python mem_sync.py uninstall-task
+```
+
+- **配置**（`sync.toml`，或 `bridge.toml` 的 `[sync]` 表；CLI 显式参数优先）：`interval_min=30`、`directions="both"`（p2c/c2p/both）、`auto_apply="off"`（off｜add-only）、可选 `since`/`type`/`keyword`、静默时段 `quiet_start`/`quiet_end`（HH:MM，支持跨午夜）；非法值退出码 2 且不写任何东西
+- **默认安全**：`off` 只报告；`add-only` 只写 `add`——`update`/`outdated`/`conflict` 永不自动执行；无新增不写盘、不建备份；写失败/rebuild 失败审计记 `error`、退出码 1、该条不写
+- **锁**：`<sync_dir>/.lock` 文件锁（过期或死进程残留会自动回收），与手工 `mem_carry.py --apply` 共用同一把锁，同一时刻只有一个写入者；抢不到锁跳过写盘并记 `skipped=locked`
+- **审计**：`<sync_dir>/audit.jsonl` 每方向一条（`ts/direction/counts/applied/written/error/skipped` + 冲突/待刷新条目名），超 500 条自动裁剪；冲突/待刷新/写失败/锁占用在终端用 `[!]` 高亮（`notify_fn` 留桌面通知接口）
+- **sync_dir**：默认 `~/.freefall-bridge/sync`（`FREEFALL_SYNC_DIR` 可隔离，测试用临时目录）
+- **退出码**：0 成功（含无变更/锁跳过）｜1 执行或写盘失败｜2 配置或参数错误
+- `test_memory_auto_sync.py` **119/119**（临时两库+临时 sync 目录；off 零写入 / add-only 只写 add / 锁互斥 / 审计轮转 / 失败可追溯 / 幂等 / CLI / 计划任务命令；不碰真实库）
 
 ### 眼睛：摄像头看人 / 看页面（v0.18.0，`eyes.py` + `--eyes on`）
 
@@ -716,7 +737,7 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 主人画像常驻槽（v0.34.0，add-owner-profile-slot）：`cabin_memory.py` L0 `owner_profile.md`（原子写 ≤600B）+ `profile_text` `[主人]` 段每轮必带（独立 200B，`--mem off`/guest 不注入）+ 口述「记住我叫…/以后叫我…/我习惯…/我喜欢…/我不吃…/我对…过敏」写画像不执行不落 L3 + CLI `profile show|edit|set`；`test_owner_profile.py` 53/53
 - [x] 对话与动手一条流（v0.32.0，add-chat-act-stream）：实时对话 `desktop_task` 异步回执「收到，我开始做了」+ 后台执行 + `[任务进展]/[任务完成]/[任务失败]` 旁白口语播报（忙时排队）+ AEC 插话取消任务不再播报；`--chat-tasks async|sync`（默认 async）；`test_realtime_chat.py` 165/165
 - [x] 执行中真改口·续做（v0.33.0，add-midtask-redirect）：`command_mailbox.amend` 拼「原任务+改口+当前屏幕状态继续」；`Bridge.last_task_text`/`_redirect_count`，刹停旧任务后续做、trace `改口续做`、`[改口] 承接` 日志；连续改口 >3 次降级普通排队；`test_mailbox_redirect.py` 29/29
-- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · P1-2 face-identity 人脸身份 ✅ · `add-memory-auto-sync` 自动同步；P2 `add-desktop-shell` 桌面壳 · `add-confirm-gate` 确认闸 · `add-bench-suite` 基准评测
+- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · P1-2 face-identity 人脸身份 ✅ · P1-3 memory-auto-sync 自动同步 ✅；P2 `add-desktop-shell` 桌面壳 · `add-confirm-gate` 确认闸 · `add-bench-suite` 基准评测
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 - [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
 - [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`
@@ -735,7 +756,7 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 人机同说区分 / 防自循环回声防火墙（v0.27.0，add-echo-guard）：`echo_guard.py` 拼音级比对三态 echo/mixed/human（连续 ≥2 音节匹配块、双覆盖闸防误剥、数字刻度残余判 echo、`EchoGuard` 账本流式更新 + TTL 6s + 最多 6 句）+ `voice_bridge` 播后过滤（`[回声拦截]` drop / `[双讲]` replace / pass，唤醒词豁免）+ 双讲抢话只取人话 + 热停不误触发 + `_announce` 记账
 - [x] 原生实时语音对话（v0.28.0，add-realtime-chat）：`realtime_chat.py`（`RealtimeChat` WS 会话 + `EchoGate` 半双工防回声 + `PcmSpeaker` 24k 流式播放 + `RealtimeChatHost`）+ `voice_bridge.py --chat realtime`（模型/音色/静音参数、`--wav` 离线回放）+ `desktop_task` 工具交现有任务链（记忆/快路径/规划/执行/落档）；`test_realtime_chat.py` 103/103；真机两轮中文多轮、打开画图工具链、真声模式均通过
 - [x] 实时对话本地 AEC 全双工打断（v0.29.0，add-realtime-aec）：`echo_cancel.py`（RefRing 参考缓冲 + FFT互相关延迟估计 + 128ms NLMS + 双讲判定）、`realtime_chat.py`（`PcmSpeaker.on_ref` / `cancel_response` / `EchoGate.on_interrupted` / `RealtimeChatHost(aec=)` 停播+取消+放行+丢残留）、`voice_bridge.py --chat-aec`、`aec_bench.py` 真机台架；`test_echo_cancel.py` 29/29、`test_realtime_chat.py` 124/124
-- [ ] 记忆自动同步（2026-12-21 正式立项 `add-memory-auto-sync`，活跃提案 0/14 待排期）：`mem_sync.py` 定期调度层（默认 off 只报告 / add-only 仅自动新增；锁 + 审计 + 计划任务；实时 Phase C 另开）
+- [x] 记忆定期自动同步（v0.36.0，add-memory-auto-sync）：`mem_sync.py` 配置 `sync.toml`/`bridge.toml [sync]`（CLI 优先）；`once` 默认 off 只报告 + 审计，`add-only` 只写 add（update/outdated/conflict 永不自动）；`<sync_dir>/.lock` 与 `mem_carry.py --apply` 共用（死进程/过期可回收）；`audit.jsonl` 轮转 + `[!]` 提醒 + `notify_fn`；`run` 常驻循环、`install-task/uninstall-task`（schtasks）、`status` JSON；真实库只读冒烟零写入；`test_memory_auto_sync.py` 119/119
 
 ## License
 
