@@ -321,6 +321,9 @@ class Bridge:
         self.tainted = False      # 本句是否开始于任务执行期间（执行中听到的话进邮箱/过滤）
         # 指令邮箱（add-command-mailbox）：执行中听到的话排队，任务结束接力执行
         self.mailbox = mbx_mod.CommandMailbox(maxlen=getattr(args, "mailbox_max", mbx_mod.MAILBOX_MAX))
+        self.last_task_text = ""   # 最近一轮任务原话（改口续做的基准，add-midtask-redirect）
+        self._redirect_count = 0   # 当前任务链连续改口次数（>3 降级为普通排队）
+        self._pending_mail_meta = None  # 邮箱接力条目附带的续做元信息（_kick_mailbox → _run_task 消费）
         self._mail_tasks = set()  # 邮箱接力任务引用（退出时取消）
         self._distilling = False  # 蒸馏是否在跑（add-memory-distill）
         self._distill_tasks = set()
@@ -959,11 +962,11 @@ class Bridge:
     def _mailbox_on(self):
         return getattr(self.args, "mailbox", "on") != "off"
 
-    def _mailbox_enqueue(self, text, src="执行中", steer=False):
+    def _mailbox_enqueue(self, text, src="执行中", steer=False, base_task=None, redirects=None):
         """入邮箱；改口（steer）先清空旧队列再插到最前。返回排队序号（1 起）或 None（满/空）。"""
         if steer:
             self.mailbox.clear()
-        n = self.mailbox.enqueue(text, src=src, front=steer)
+        n = self.mailbox.enqueue(text, src=src, front=steer, base_task=base_task, redirects=redirects)
         if n is None:
             print(f"\n  [邮箱] 队列已满（{self.mailbox.maxlen} 条）→ 丢弃「{str(text)[:40]}」", flush=True)
         elif steer:
@@ -1020,21 +1023,48 @@ class Bridge:
                 return
             # 改口先把当前任务中止（stop_task 会清空旧队列），再把新指令入队——顺序不能反，
             # 否则 stop_task 的"停止即全停"会把刚入队的新指令一起清掉（端到端实测抓到）
+            # 改口续做（add-midtask-redirect）：有原任务且未超上限 → 拼「原任务+改口」上下文续做；
+            # 连续改口 > REDIRECT_MAX_DEFAULT 次 → 降级为普通排队（不中断当前、不拼原任务）
+            base = str(getattr(self, "last_task_text", "") or "").strip()
+            redirects = int(getattr(self, "_redirect_count", 0) or 0)
+            degraded = False
+            amended = ""
             if steer:
-                old_n = len(self.mailbox)
-                if await self.stop_task("邮箱改口"):
-                    print("  [邮箱] 改口 → 已中止当前任务，马上执行新指令", flush=True)
-                elif old_n:
-                    self.mailbox.clear()
-                    print(f"  [邮箱] 已清空 {old_n} 条排队指令（改口）", flush=True)
-            n = self._mailbox_enqueue(qtext, "邮箱", steer=steer)
+                if base and redirects >= mbx_mod.REDIRECT_MAX_DEFAULT:
+                    degraded = True
+                    print(f"  [改口] 连续改口已 {redirects} 次（上限 {mbx_mod.REDIRECT_MAX_DEFAULT}）→ 降级为普通排队",
+                          flush=True)
+                else:
+                    old_n = len(self.mailbox)
+                    if await self.stop_task("邮箱改口"):
+                        print("  [邮箱] 改口 → 已中止当前任务，马上执行新指令", flush=True)
+                    elif old_n:
+                        self.mailbox.clear()
+                        print(f"  [邮箱] 已清空 {old_n} 条排队指令（改口）", flush=True)
+                    if base:
+                        # 续做里保留主人原话改口（含「不对/改成」更贴近口语，spec 场景口径）；
+                        # 日志仍显示提取后的新要求 qtext
+                        amended = mbx_mod.amend(base, str(bare or text or "").strip())
+                        redirects += 1
+                        print(f"  [改口] 承接「{base[:36]}」→ {qtext[:40]}", flush=True)
+            if degraded:
+                n = self._mailbox_enqueue(qtext, "邮箱", steer=False)
+            else:
+                n = self._mailbox_enqueue(amended or qtext, "邮箱", steer=steer,
+                                          base_task=base if amended else None,
+                                          redirects=redirects if amended else None)
+                if amended:
+                    self._redirect_count = redirects
             with tr.stage("gate") as gsp:
                 if n is None:
                     gsp.status = "drop"
                     gsp.note = "邮箱已满"
                     tr.set_outcome("邮箱满丢弃")
+                elif degraded:
+                    gsp.note = "改口降级"
+                    tr.set_outcome("改口降级")
                 elif steer:
-                    gsp.note = "邮箱改口"
+                    gsp.note = "改口续做" if amended else "邮箱改口"
                     tr.set_outcome("邮箱改口")
                 else:
                     gsp.note = f"邮箱排队#{n}"
@@ -1052,21 +1082,28 @@ class Bridge:
         if not item:
             return False
         txt = item["text"]
-        print(f"  [邮箱] 接着执行刚才排队的指令：{txt[:40]}", flush=True)
+        if item.get("base_task"):
+            print(f"  [邮箱] 改口续做：{txt[:60]}", flush=True)
+        else:
+            print(f"  [邮箱] 接着执行刚才排队的指令：{txt[:40]}", flush=True)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # 无运行中的事件循环（同步单测直接调 _run_task）：放回队首，下次再接力
+            self.mailbox.enqueue(txt, src=item.get("src", "邮箱"), front=True,
+                                 base_task=item.get("base_task"), redirects=item.get("redirects"))
+            return False
 
         async def run_item():
+            self._pending_mail_meta = item if item.get("base_task") is not None else None
             try:
                 await self.on_sentence(txt, "邮箱")
             except Exception as e:
                 print(f"  [邮箱异常] {type(e).__name__}: {e}", flush=True)
-        try:
-            t = asyncio.create_task(run_item())
-            self._mail_tasks.add(t)
-            t.add_done_callback(self._mail_tasks.discard)
-        except RuntimeError:
-            # 无运行中的事件循环（同步单测直接调 _run_task）：放回队首，下次再接力
-            self.mailbox.enqueue(txt, src=item.get("src", "邮箱"), front=True)
-            return False
+        t = loop.create_task(run_item())
+        self._mail_tasks.add(t)
+        t.add_done_callback(self._mail_tasks.discard)
         return True
 
     # ---- 记忆写入蒸馏（add-memory-distill）：批量/会话结束把队列蒸馏进长期库 ----
@@ -1269,6 +1306,9 @@ class Bridge:
         own_trace = trace is None
         if own_trace:
             trace = self._h().begin(cleaned, src or "内部")
+        # 改口续做元信息（add-midtask-redirect）：由 _kick_mailbox 挂上，本轮开头消费掉
+        mail_meta = getattr(self, "_pending_mail_meta", None)
+        self._pending_mail_meta = None
         prep = asyncio.Event()          # 本任务的待执行取消信号（进 hand 前有效）
         self._prep_cancel = prep
         try:
@@ -1424,6 +1464,13 @@ class Bridge:
                     print(f"  [快路径] 匹配异常（{type(e).__name__}）→ 回退执行器", flush=True)
             self.busy = True
             self._prep_cancel = None  # 进 hand 后改由 proc.kill 制动，不再走待执行取消
+            # 改口续做：记录本轮「原任务」基准与连续改口次数（续做轮保留根任务，不叠加拼接文本）
+            if mail_meta and mail_meta.get("base_task") is not None:
+                self.last_task_text = str(mail_meta.get("base_task") or "")
+                self._redirect_count = int(mail_meta.get("redirects") or 0)
+            else:
+                self.last_task_text = str(cleaned or "")
+                self._redirect_count = 0
             self.t0 = time.time()
             self.last_actions = []
             rc = 1

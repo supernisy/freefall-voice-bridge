@@ -165,6 +165,53 @@ def is_steer(text):
     return steer_instruction(t) != t
 
 
+# ---- 改口续做（add-midtask-redirect，v0.33.0）----
+REDIRECT_MAX_DEFAULT = 3       # 同一任务连续改口上限；超过退化为普通排队（防死循环）
+AMEND_MAX_LEN = 400            # 续做指令总长上限（超出截断原任务尾部）
+
+_AMEND_HEAD = "原任务："
+_AMEND_MID = "。主人改口："
+_AMEND_TAIL = "。请在当前屏幕状态基础上继续，只做改口后的要求，不要重头再来。"
+
+
+def amend(base_task, steer_text, max_len=AMEND_MAX_LEN):
+    """把「原任务 + 主人改口」拼成续做指令（纯函数）。
+
+    base 为空 → 返回 steer 原文（无原任务时退化为普通改口）；
+    否则返回固定模板；超过 max_len 时优先截断原任务尾部（加「…」），仍超则截改口要求尾部。
+    """
+    base = _strip(base_task)
+    steer = _strip(steer_text)
+    try:
+        max_len = int(max_len)
+    except (TypeError, ValueError):
+        max_len = AMEND_MAX_LEN
+    if max_len <= 0:
+        return ""
+    if not base:
+        return steer[:max_len]
+    if not steer:
+        return base[:max_len]
+    fixed = len(_AMEND_HEAD) + len(_AMEND_MID) + len(_AMEND_TAIL)
+    room = max_len - fixed
+    if room <= 0:
+        return (base + steer)[:max_len]
+    full_b = len(base)
+    full_s = len(steer)
+    if full_b + full_s <= room:
+        return f"{_AMEND_HEAD}{base}{_AMEND_MID}{steer}{_AMEND_TAIL}"
+    # 先只截原任务尾部，保住改口要求全文
+    room_b = room - full_s
+    if room_b >= 2:
+        return f"{_AMEND_HEAD}{base[:room_b - 1]}…{_AMEND_MID}{steer}{_AMEND_TAIL}"
+    # 原任务/改口都太长：各分一半预算（原任务至少留 1 字）
+    room_b = max(1, room // 2)
+    room_s = max(1, room - room_b)
+    b = base if full_b <= room_b else (base[:room_b - 1] + "…")
+    s = steer if full_s <= room_s else (steer[:room_s - 1] + "…")
+    return f"{_AMEND_HEAD}{b}{_AMEND_MID}{s}{_AMEND_TAIL}"
+
+
 class CommandMailbox:
     """任务执行中听到的话的暂存队列（FIFO；改口可插队到最前）。"""
 
@@ -181,14 +228,18 @@ class CommandMailbox:
     def items(self):
         return list(self._items)
 
-    def enqueue(self, text, src="执行中", front=False, ts=None):
-        """入队；满员返回 None，否则返回当前排队序号（1 起）。"""
+    def enqueue(self, text, src="执行中", front=False, ts=None, base_task=None, redirects=None):
+        """入队；满员返回 None，否则返回当前排队序号（1 起）。
+        base_task/redirects：改口续做条目附带「原任务」与连续改口次数（供接力执行时保留基准）。"""
         text = str(text or "").strip()
         if not text:
             return None
         if len(self._items) >= self.maxlen:
             return None
         item = {"text": text, "src": src, "ts": time.time() if ts is None else float(ts)}
+        if base_task is not None or redirects is not None:
+            item["base_task"] = str(base_task or "")
+            item["redirects"] = int(redirects or 0)
         if front:
             self._items.appendleft(item)
         else:

@@ -486,8 +486,9 @@ b2, out2 = asyncio.run(run_e2e([
     (0.70, {"type": "completed", "text": "不是打开记事本，改成打开计算器"}),
 ], fake_busy=2, wait_fn=wait_steer, timeout=8.0))
 t_st = next((t for t in b2.harness.turns if t.src == "邮箱"), None)
-chk(t_st is not None and t_st.text == "打开计算器" and t_st.outcome == "任务成功",
-    "改口：邮箱轮只执行提取后的「打开计算器」且成功")
+# v0.33 改口续做（add-midtask-redirect）：原任务「打开记事本」已执行，改口后新任务文本带原任务上下文续做
+chk(t_st is not None and t_st.text == mbx.amend("打开记事本", "不是打开记事本，改成打开计算器") and t_st.outcome == "任务成功",
+    "改口：邮箱轮按原任务+改口续做并成功")
 chk("[刹车] 邮箱改口 → 已终止当前任务" in out2, "改口打印中止当前任务")
 t_steer_tr = next((t for t in b2.harness.turns if t.outcome == "邮箱改口"), None)
 chk(t_steer_tr is not None, "改口轮 trace 记 邮箱改口")
