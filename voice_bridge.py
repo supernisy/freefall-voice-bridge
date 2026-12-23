@@ -2359,6 +2359,28 @@ def apply_settings(args, cfg):
     if ex is None:
         ex = (engd or {}).get("executor") or cfg.get("executor", "freefall")
     args.executor = str(ex).strip().lower() or "freefall"
+    # 流式看屏执行器 pulse（add-pulse-sense）：抓屏帧率 / 变化阈值 / 步数上限；CLI > toml > 默认
+    pf = getattr(args, "pulse_fps", None)
+    if pf is None:
+        pf = cfg.get("pulse_fps", 3.0)
+    try:
+        args.pulse_fps = max(0.5, min(10.0, float(pf)))
+    except (TypeError, ValueError):
+        args.pulse_fps = 3.0
+    pt = getattr(args, "pulse_change_thr", None)
+    if pt is None:
+        pt = cfg.get("pulse_change_thr", 1.0)
+    try:
+        args.pulse_change_thr = max(0.5, min(60.0, float(pt)))
+    except (TypeError, ValueError):
+        args.pulse_change_thr = 1.0
+    pmt = getattr(args, "pulse_max_turns", None)
+    if pmt is None:
+        pmt = cfg.get("pulse_max_turns", 12)
+    try:
+        args.pulse_max_turns = max(1, min(30, int(pmt)))
+    except (TypeError, ValueError):
+        args.pulse_max_turns = 12
     # 会话工作记忆（add-session-working-memory）：on|off 默认 on；轮数/有效期 CLI > toml > 默认
     wv = getattr(args, "workmem", None)
     if wv is None:
@@ -2556,6 +2578,9 @@ def apply_settings(args, cfg):
             "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
             "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi, "mem": args.mem,
             "executor": args.executor, "engine": getattr(args, "engine", ""),
+            "pulse_fps": getattr(args, "pulse_fps", 3.0),
+            "pulse_change_thr": getattr(args, "pulse_change_thr", 1.0),
+            "pulse_max_turns": getattr(args, "pulse_max_turns", 12),
             "workmem": args.workmem,
             "workmem_turns": args.workmem_turns, "workmem_ttl": args.workmem_ttl,
             "asr": args.asr, "asr_model": args.asr_model,
@@ -2625,7 +2650,14 @@ def main():
     ap.add_argument("--list-engines", action="store_true",
                     help="列出全部发动机档位与就绪自检（执行器/大脑/网关/key），打印后退出")
     ap.add_argument("--executor", default=None,
-                    help="执行器/手眼适配(默认 bridge.toml 或 freefall)；可换 skydive 升级适配器")
+                    help="执行器/手眼适配(默认 bridge.toml 或 freefall)；可换 skydive 升级适配器 / pulse 流式看屏")
+    ap.add_argument("--pulse-fps", type=float, default=None,
+                    help="pulse 执行器后台抓屏帧率(默认 bridge.toml pulse_fps 或 3.0，范围 0.5~10)")
+    ap.add_argument("--pulse-change-thr", type=float, default=None,
+                    help="pulse 变化门控阈值(默认 bridge.toml pulse_change_thr 或 1.0)：灰度缩略图(64×40，去底边任务栏带)里"
+                         "灰度差≥10 的格子数≥该值才算画面变化；越大越迟钝越省 token，越小越灵敏")
+    ap.add_argument("--pulse-max-turns", type=int, default=None,
+                    help="pulse 执行器步数上限(默认 bridge.toml pulse_max_turns 或 12，范围 1~30)")
     ap.add_argument("--skydive-cmd", default=None,
                     help="skydive 执行器命令模板(默认 bridge.toml skydive_cmd 或 `skydive run --text {text}`；{text} 占位)")
     ap.add_argument("--workmem", choices=("on", "off"), default=None,
@@ -2750,7 +2782,9 @@ def main():
               f"vad_thr={eff['vad_thr']} kws={eff['kws']} roi={eff['roi']} mem={eff['mem']} "
               f"asr={eff['asr']} planner={eff['planner_model']} "
               f"workmem={eff['workmem']}({eff['workmem_turns']}轮/{eff['workmem_ttl']:.0f}s) "
-              f"engine={eff.get('engine') or '-'} executor={eff['executor']} fast_cmd={eff['fast_cmd']} mouth={eff['mouth']} vp={eff['vp']} harness={eff['harness']} announce={ann_disp} "
+              f"engine={eff.get('engine') or '-'} executor={eff['executor']} "
+              f"pulse={eff['pulse_fps']:g}fps/阈值{eff['pulse_change_thr']:g}/{eff['pulse_max_turns']}轮 "
+              f"fast_cmd={eff['fast_cmd']} mouth={eff['mouth']} vp={eff['vp']} harness={eff['harness']} announce={ann_disp} "
               f"eyes={eff['eyes']} watch={eff['watch']} ctx={eff['eyes_context']} "
               f"mailbox={eff['mailbox']}(max{eff['mailbox_max']}) "
               f"distill={eff['mem_distill']}({eff['distill_batch']}条/批) 停止词={eff['stop_words']}个", flush=True)

@@ -149,6 +149,25 @@ python voice_bridge.py --engine skydive            # 换手：官方/更强 comp
 - 优先级：**命令行显式参数（如 `--planner-model`/`--executor`）> 发动机档 > bridge.toml 顶层字段 > 内置默认**；未知档启动即报错列可用档；启动打印 `[发动机] 档位=… 执行器=… 大脑=…（可换: …）`
 - 验证：`test_engine_profiles.py` 29/29；真机 `--engine freefall-max --dry-run --text "打开记事本"` → `[执行中] 执行器=freefall 大脑=qwen4-max`，规划 `press win+r → type notepad → press return → done`；`--engine skydive` 未安装安全 127 不崩
 
+### 流式看屏执行器 pulse（v0.31.0，`--executor pulse`）
+
+SkyDive 是「持续看着屏幕、看到变化就点」；freefall 是「截图 → 思考 → 点击」一次一轮回。`pulse` 把「看」变成后台持续帧流 + 变化门控 + 多模态 JSON 动作循环（**不依赖 freefall 子进程、零新依赖**）：
+
+```bash
+python voice_bridge.py --executor pulse --text "打开计算器，算 2×5"       # 流式看屏执行
+python voice_bridge.py --executor pulse --dry-run --text "打开记事本"     # 只看计划不注入（安全试跑）
+python voice_bridge.py --executor pulse --engine freefall-max --text "…"  # 换更强大脑（qwen4-max）跑 pulse
+```
+
+- `pulse_sense.py`：`FrameStream` 后台线程按 `--pulse-fps`（默认 3，0.5~10）抓屏、1280 长边 JPEG + 64×40 灰度缩略图；`frame_diff` 逐格比较——**灰度差 ≥10 的格子数 ≥ `--pulse-change-thr`（默认 1）才算画面变化**（格计数，小窗口里的计算器数字变化也能命中；底边 5% 任务栏带不计入，避免时钟跳秒误触发）；版本号只在变化时 +1，`latest()` 只保留最新帧
+- `PulseLoop`：首步立即调多模态规划器（复用 `planner_env`，模型/网关/`--engine` 档位同一套）→ 严格 JSON `{"actions": ["click 556 303", "key return"], "say": "", "done": false}` → 本地注入；**画面没变就一直等，等到 `wait_timeout`（6s，冷启动应用实测 4s+）仍无变化就收口、不重复调模型**；解析失败/网关异常重试一次；`--pulse-max-turns`（默认 12，1~30）收口；每步检查取消信号 → 停止词刹车/改口立即停（`bridge.proc` 挂 `_CancelToken`，`stop_task` 原路径可用）
+- 动作注入（`PulseActuator`，Windows ctypes 键鼠 + 剪贴板粘贴，中文直接 `type "中文"`）：`move X Y` / `click X Y [left|right|middle] [xN]` / `double X Y` / `drag X1 Y1 X2 Y2` / `scroll X Y DX DY` / `type "text"` / `key KEY[+KEY]`（`press` 同义）/ `wait MS`；**进程已声明 DPI 感知**（150% 缩放下 `SetCursorPos` 与截图物理像素才一致，否则点击全体打偏）；截图 1280 长边 → 真实屏幕自动按比例换算
+- `pulse_prompt.py`：系统提示（JSON 协议 + 动作表 + 坐标说明 + 规则：**打开新窗口/对话框的动作单独成一步停下看截图，别在同一步里接着输入**）+ 本轮用户消息（任务 / 画面尺寸 / 最近 6 步动作史）；截图以 data URL 进 OpenAI 兼容 chat/completions
+- 事件行与 freefall 同形：`cmd 1.1 click 556 303` / `result: …` → 复用 `parse_action`，动作摘要写 `bridge.last_actions`（工作记忆指代锚点照常）
+- 配置：`--executor pulse`（或 `bridge.toml executor = "pulse"`）；`--pulse-fps` / `--pulse-change-thr` / `--pulse-max-turns`（CLI > `bridge.toml` > 默认）；启动摘要含 `pulse=3fps/阈值1/12轮`
+- 验证：`test_pulse_sense.py` **103/103**（帧差格计数含小窗口数字变化/时钟带忽略、帧流线程不变不涨版本、8 类动作解析/注入/坐标换算、决策解析容错、循环 无变化不调模型/变化续步/上限/取消/重试一次/只回话收口/无画面、pulse 执行器接入与日志、配置合并与启动冒烟）；真机 dry-run：`qwen3.8-flash` 首步规划 `key win+r`（6.0s）；注入实测 `win+r → type "calc" → return` 真开计算器、点 `2 × 5 =` 得出 10
+- **限制**：`qwen3.8-flash` 多步稳定性一般（偶发点偏/连点），换 `--engine freefall-max`（qwen4-max）更稳；真机实测时桌面上有人同时在操作（焦点被抢）会把按键打到别的窗口，**真机无人值守/用户只发指令不同步点鼠标时才是它该跑的环境**；动作注入只支持 Windows
+
 ### Harness 编排 + 分段耗时 + 离线评测（v0.13.0）
 
 整套「耳朵→闸门→声纹→记忆→执行→播报→落档」收进 `harness.py` 编排层（不改任何业务判定），每句话一条轨迹：
@@ -668,7 +687,8 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 输入层细分 + 新 AI 接入（v0.11.0，split-input-layer）：`AsrChannel` 契约、dashscope 云端 / local SenseVoice 本地通道、planner 模型/网关可配置
 - [x] skydive 升级适配器（v0.12.0，add-skydive-executor-adapter）：`SkydiveExecutor` 命令模板可配、JSONL 事件/动作摘要、缺失安全降级 127
 - [x] 发动机档位（v0.30.0，add-engine-profiles）：`--engine freefall|freefall-max|skydive` / `--list-engines` 自检 / `bridge.toml [engines.名字]` 自定义；CLI > 档位 > toml > 默认；`test_engine_profiles.py` 29/29
-- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-1 `add-pulse-sense` 流式看屏执行器 pulse · P0-2 `add-chat-act-stream` 对话与动手一条流 · P0-3 `add-midtask-redirect` 执行中真改口；P1 `add-owner-profile-slot` 画像槽 · `add-face-identity` 人脸身份 · `add-memory-auto-sync` 自动同步；P2 `add-desktop-shell` 桌面壳 · `add-confirm-gate` 确认闸 · `add-bench-suite` 基准评测
+- [x] 流式看屏执行器 pulse（v0.31.0，add-pulse-sense）：`--executor pulse` 后台抓帧 + 变化门控（64×40 灰度格计数，默认阈值 1 格）+ `pulse_prompt` JSON 动作循环 + `PulseActuator` ctypes 键鼠/剪贴板/DPI 感知；`--pulse-fps` / `--pulse-change-thr` / `--pulse-max-turns`；`test_pulse_sense.py` 103/103
+- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 `add-chat-act-stream` 对话与动手一条流 · P0-3 `add-midtask-redirect` 执行中真改口；P1 `add-owner-profile-slot` 画像槽 · `add-face-identity` 人脸身份 · `add-memory-auto-sync` 自动同步；P2 `add-desktop-shell` 桌面壳 · `add-confirm-gate` 确认闸 · `add-bench-suite` 基准评测
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 - [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
 - [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`

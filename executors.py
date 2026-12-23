@@ -11,6 +11,7 @@
 
 内置执行器：
   - freefall（默认）：开源平替，freefall + planner（默认 qwen3.8-flash，模型/网关可配置）
+  - pulse（流式看屏，v0.31.0）：后台持续抓帧 + 变化门控 + 多模态 JSON 动作循环（pulse_sense.py），不依赖子进程
   - skydive（升级适配器）：官方/更强 computer-use agent 的接入壳——命令模板可配（bridge.toml `skydive_cmd`），
     本机未安装时执行会安全返回 127 并打印安装指引，不影响其余链路
 
@@ -328,6 +329,92 @@ class SkydiveExecutor(Executor):
             bridge.proc = None
         bridge.last_actions = actions[-ACTION_TAG_KEEP:]
         print(f"  [执行完] 退出码 {rc} | 耗时 {time.time()-t0:.1f}s", flush=True)
+        return rc
+
+
+# ============================================================
+# 2.5) pulse：流式看屏执行器（add-pulse-sense，v0.31.0）
+#      持续抓帧 + 变化门控 + JSON 动作循环；不依赖 freefall 子进程，取消经 bridge.proc 契约
+# ============================================================
+class _CancelToken:
+    """把 pulse 循环挂到 bridge.proc 契约上：stop_task 调 poll()/kill() 即可刹车。"""
+
+    def __init__(self):
+        self._c = False
+
+    def poll(self):
+        return 1 if self._c else None
+
+    def kill(self):
+        self._c = True
+
+    @property
+    def canceled(self):
+        return self._c
+
+
+@register
+class PulseExecutor(Executor):
+    """流式看屏执行器 pulse（add-pulse-sense）：后台按 fps 抓屏 + 帧差变化门控；每步把最新帧
+    交给多模态 planner → 严格 JSON 动作集 → 本地注入（键鼠/剪贴板/等待）。
+
+    能力：stream.sense（持续帧流）/ actions.digest（动作摘要写 bridge.last_actions）/ dry_run /
+    stdout.events（`cmd N.N …` / `result: …` 行，与 freefall 同形，兼容 parse_action）。
+    取消：bridge.proc 挂 _CancelToken（poll/kill），停止词刹车/改口 → kill() → 循环下一步前退出。
+    测试注入：bridge.pulse_frames / pulse_planner / pulse_actor 可替换默认组件。
+    """
+
+    name = "pulse"
+    capabilities = frozenset({"stream.sense", "actions.digest", "dry_run", "stdout.events"})
+
+    def run(self, text, bridge):
+        import pulse_sense
+        a = bridge.args
+        plan = planner_env(a)
+        dry = bool(getattr(a, "dry_run", False))
+        fps = float(getattr(a, "pulse_fps", pulse_sense.DEFAULT_FPS) or pulse_sense.DEFAULT_FPS)
+        thr = float(getattr(a, "pulse_change_thr", pulse_sense.DEFAULT_CHANGE_THR))
+        if thr is None:
+            thr = pulse_sense.DEFAULT_CHANGE_THR
+        turns = int(getattr(a, "pulse_max_turns", pulse_sense.DEFAULT_MAX_TURNS)
+                    or pulse_sense.DEFAULT_MAX_TURNS)
+        turns = max(1, min(30, turns))
+        print(f"  [执行中] 执行器=pulse 大脑={plan['model']} 抓屏={fps:g}fps "
+              f"变化阈值={thr:g} 上限={turns}轮{' DRY' if dry else ''}", flush=True)
+        token = _CancelToken()
+        frames = getattr(bridge, "pulse_frames", None)
+        if frames is None:
+            frames = pulse_sense.FrameStream(fps=fps, change_thr=thr)
+        planner = getattr(bridge, "pulse_planner", None)
+        if planner is None:
+            planner = pulse_sense.build_planner(plan["model"], plan["base_url"], plan["key"],
+                                                timeout=float(getattr(a, "pulse_timeout", 60.0) or 60.0))
+        actor = getattr(bridge, "pulse_actor", None)
+        if actor is None:
+            actor = pulse_sense.PulseActuator(dry=dry)
+        try:
+            frames.start()
+            loop = pulse_sense.PulseLoop(text, planner, actor, frames, max_turns=turns,
+                                         cancel=lambda: token.canceled,
+                                         log=lambda s: print(s, flush=True))
+            res = loop.run()
+        except Exception as e:
+            print(f"  [pulse·异常] {type(e).__name__}: {e}", flush=True)
+            res = {"ok": False, "turns": 0, "actions": [], "say": "",
+                   "elapsed_ms": 0, "reason": f"异常: {type(e).__name__}"}
+        finally:
+            try:
+                frames.stop()
+            except Exception:
+                pass
+            bridge.proc = None
+        actions = list(res.get("actions") or [])
+        bridge.last_actions = actions[-ACTION_TAG_KEEP:]
+        if res.get("say") and not res.get("ok"):
+            print(f"  result: {str(res['say'])[:175]}", flush=True)
+        rc = 0 if res.get("ok") else 1
+        print(f"  [执行完] 退出码 {rc} | 耗时 {res.get('elapsed_ms', 0) / 1000.0:.1f}s | "
+              f"步数 {res.get('turns', 0)}/{turns} | 原因 {res.get('reason', '')}", flush=True)
         return rc
 
 

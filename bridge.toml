@@ -50,8 +50,16 @@ mem = "auto"
 # planner_base_url = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
 # planner_key_env = "TOKEN_PLAN_API_KEY"
 
-# 执行器（手眼）适配器（decouple-executor-port）：默认 freefall；可换 skydive 升级适配器
+# 执行器（手眼）适配器（decouple-executor-port）：默认 freefall；可换 pulse 流式看屏 / skydive 升级适配器
 executor = "freefall"
+# pulse 流式看屏执行器（add-pulse-sense，v0.31.0）：后台持续抓帧 + 变化门控 + JSON 动作循环
+#   启用：--executor pulse 或把上面 executor 改成 "pulse"
+#   fps=后台抓屏帧率(0.5~10)；change_thr=变化阈值(缩略图显著变化格数，默认 1.0：格子灰度差≥10 记一格，
+#   总数≥阈值才算画面变化；底边 5% 任务栏带不计入避免时钟跳秒)；max_turns=步数上限(1~30)
+#   无变化不调模型、首步立即调模型；停止词刹车/改口即停
+# pulse_fps = 3.0
+# pulse_change_thr = 1.0
+# pulse_max_turns = 12
 # skydive 升级适配器命令模板（add-skydive-executor-adapter；可选，{text} 占位）
 # 例：skydive_cmd = "skydive run --text {text}"  或数组形式（路径含空格推荐）：
 # skydive_cmd = ["C:\\Program Files\\Skydive\\skydive.exe", "run", "--text", "{text}"]
