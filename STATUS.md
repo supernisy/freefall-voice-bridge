@@ -72,13 +72,28 @@
 | 30 | `add-realtime-chat` | 原生实时语音对话（v0.28.0，`--chat realtime`）：`realtime_chat.py` 直连 qwen-audio-3.0-realtime-plus（语音进语音出/原生多轮/打断协议/server_vad/desktop_task 工具）+ `EchoGate` 半双工防回声门 + `PcmSpeaker` 24k 流式播放 + `RealtimeChatHost`；桥 `--chat realtime`（`--wav` 可离线回放）。**已实现+验证 ✅（`test_realtime_chat.py` 103/103；真机两轮中文 wav → 4 轮、正确复述「蓝鲸王子/蓝色」；「帮我打开画图」→ desktop_task → 快路径 97ms 真开 mspaint → 口播「画图已经打开了」；真声模式 2 轮 5.04s 无错）** | realtime-chat | — | 6/6 |
 | 31 | `add-realtime-aec` | 本地 AEC 全双工打断（v0.29.0，`--chat-aec on`）：`echo_cancel.py`（NLMS 回声消除 + 双讲判定）+ `RealtimeChatHost(aec=)`（电脑说话中命中打断 → 停播 / `response.cancel` / 转听主人）+ 桥 `--chat-aec`；`--wav`/`--chat-mute` 自动关。**已实现+验证 ✅（`test_echo_cancel.py` 29/29：稳态 ERLE 26.2dB、纯回声 0 误触发、双讲 60ms 命中；`test_realtime_chat.py` 124/124：命中 → stop/cancel/放行/丢残留/新回答恢复；真机台架：本机回声极弱不收敛 → 0 误打断，安全降级；在线 `response.cancel` 已复验：网关接受 → `response.done` status=cancelled / reason=client_cancelled、无 error，取消后会话仍能正常回答）** | realtime-chat | — | 6/6 |
 
-> #1~#31 已交付（活跃提案：`add-memory-auto-sync` 0/14 待排期；其余全部归档）。文字座舱已就绪：后续开发可直接用 `--text` 纯文字驱动；输入层已细分（可切本地/云端通道、可接新 AI）；每句有编排耗时账单（`[编排]` / `[编排汇总]` / `eval_harness.py`）；播报可切真实 TTS（`--announce tts`，edge/sapi 自动降级）且默认流式逐句先出声（`--tts-stream on|off`），播报中喊「停」可热停（`--tts-interrupt`），播报中说新指令可抢话执行（`--barge-in`），嘴的文字来源换成 LLM 流式生成的口语回应（`--mouth auto|on|off`，token 一到就分句合成，失败回退固定文案），音色可用中文名选（16 个内置音色 + 试听页），人机同说用拼音级回声防火墙区分（整句回声丢弃、双讲只留人话、不误停）；两库记忆可显式搬运（`mem_carry.py`，默认只看计划），任务经历先入蒸馏队列（`mem_distill.py`，满批/会话结束才蒸馏入 L1/L2+L3 摘要）；执行中说的话进指令邮箱（`command_mailbox.py`：排队接力/改口中止/停止清空）；5 类确定短命令（开/关应用、音量/静音、锁屏/显示桌面、截图）走本地快路径毫秒级直办不调 planner（`--fast-cmd on`，`fast_cmd.py`）；眼睛可按需看人/看页面（`--eyes on`，`eyes.py`），二期可后台持续在场监测 + `[当前环境]` 注入 planner（`--watch on`，`eyes_watch.py`）；声纹多条件重注册 v0.23.0 + AS-Norm 归一化 v0.24.0（soft/normal/loud 多模板 + 灰区放行 + 29 段 TTS 旁白 29 拦截 0 误判 + `bridge.toml voiceprint="off"` 调试期默认关，`--vp` 开）。
+| 32 | `add-engine-profiles` | 发动机档位（v0.30.0，`--engine`）：一个名字同时换 执行器+规划模型+网关+key。`executors.py`：`DEFAULT_ENGINES`（`freefall` / `freefall-max`=qwen4-max / `skydive`）+ `resolve_engine`（自定义 `[engines.名字]` 可新增/覆盖档位，未知档抛错）+ `engine_names` + `engine_report` 自检（执行器/key/可执行文件）；`voice_bridge.py`：`--engine` / `--list-engines`、apply_settings 优先级 **CLI 显式 > 档位 > toml 顶层 > 默认**、摘要 `engine`、启动 `[发动机]` 行、未知档退出 1；`bridge.toml` 示例。**已实现+验证 ✅（`test_engine_profiles.py` 29/29；回归 executor 14 / config 33 / text 25 全过；真机 `--engine freefall-max --dry-run` → 大脑=qwen4-max 规划正确；`--engine skydive` 未安装安全 127）** | engine-profiles | — | 11/11 |
+
+> #1~#32 已交付（活跃提案：`add-memory-auto-sync` 0/14 待排期；其余全部归档）。文字座舱已就绪：后续开发可直接用 `--text` 纯文字驱动；输入层已细分（可切本地/云端通道、可接新 AI）；每句有编排耗时账单（`[编排]` / `[编排汇总]` / `eval_harness.py`）；播报可切真实 TTS（`--announce tts`，edge/sapi 自动降级）且默认流式逐句先出声（`--tts-stream on|off`），播报中喊「停」可热停（`--tts-interrupt`），播报中说新指令可抢话执行（`--barge-in`），嘴的文字来源换成 LLM 流式生成的口语回应（`--mouth auto|on|off`，token 一到就分句合成，失败回退固定文案），音色可用中文名选（16 个内置音色 + 试听页），人机同说用拼音级回声防火墙区分（整句回声丢弃、双讲只留人话、不误停）；两库记忆可显式搬运（`mem_carry.py`，默认只看计划），任务经历先入蒸馏队列（`mem_distill.py`，满批/会话结束才蒸馏入 L1/L2+L3 摘要）；执行中说的话进指令邮箱（`command_mailbox.py`：排队接力/改口中止/停止清空）；5 类确定短命令（开/关应用、音量/静音、锁屏/显示桌面、截图）走本地快路径毫秒级直办不调 planner（`--fast-cmd on`，`fast_cmd.py`）；眼睛可按需看人/看页面（`--eyes on`，`eyes.py`），二期可后台持续在场监测 + `[当前环境]` 注入 planner（`--watch on`，`eyes_watch.py`）；声纹多条件重注册 v0.23.0 + AS-Norm 归一化 v0.24.0（soft/normal/loud 多模板 + 灰区放行 + 29 段 TTS 旁白 29 拦截 0 误判 + `bridge.toml voiceprint="off"` 调试期默认关，`--vp` 开）。
 
 ## ⏳ 已立项待开发（活跃提案）
 
-| 提案 | 一句话 | 进度 |
-|---|---|---|
-| `add-memory-auto-sync` | 记忆定期同步调度层（`mem_sync.py`：默认 off 只报告、add-only 仅自动新增；锁 + 审计 + 计划任务；实时同步另开） | 0/14 |
+### 🎯 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 逐条执行）
+
+| 优先级 | 提案 | 一句话 | 进度 |
+|---|---|---|---|
+| P0-0 | `add-engine-profiles` | 发动机档位：`--engine freefall\|freefall-max\|skydive` 一键换 执行器+大脑+网关；`--list-engines` 自检；`[engines.名字]` 自定义（换发动机只改配置） | 11/11 ✅ 已交付并归档 |
+| P0-1 | `add-pulse-sense` | 流式看屏执行器 `pulse`：后台持续抓帧 + 变化门控 + 动作循环（替代截图轮询，追 SkyDive 的实时感知） | 0/9 |
+| P0-2 | `add-chat-act-stream` | 对话与动手一条流：实时对话里 `desktop_task` 异步回执 + 进度/完成让模型口播 + 插话取消任务 | 0/10 |
+| P0-3 | `add-midtask-redirect` | 执行中真改口：停旧任务 + 带原任务上下文续做（「在当前屏幕状态基础上继续」） | 0/7 |
+| P1-1 | `add-owner-profile-slot` | 主人画像常驻槽位：`[主人]` 段每轮必带（称呼/偏好/禁忌），口述可写，不靠召回碰运气 | 0/8 |
+| P1-2 | `add-face-identity` | 本地人脸身份识别 + 主动行为：主人问候 / 陌生人 guest / 可选离开锁屏；无模型降级 | 0/7 |
+| P1-3 | `add-memory-auto-sync` | 记忆定期同步调度层（默认 off 只报告、add-only 仅自动新增；锁 + 审计 + 计划任务） | 0/14 |
+| P2-1 | `add-desktop-shell` | 常驻桌面壳：托盘 + 全局 Stop 热键 + 置顶半透明状态浮层（听/想/做/说） | 0/8 |
+| P2-2 | `add-confirm-gate` | 敏感操作确认闸：删文件/发送/支付/关机前暂停等「确认」，默认 off | 0/8 |
+| P2-3 | `add-bench-suite` | 换发动机基准评测 `bench_engine.py`：固定任务集 + 计时 + 本地成败断言 + 档位对照表 | 0/6 |
+
+> 说明：这 10 条是对标 SkyDive 的差距清单（P0 追实时体感 / P1 补管家护城河 / P2 产品化）；「发动机不足是天花板，但换了发动机要能立刻提速」——P0-0 档位口子先修好，之后每条新能力都按档位接入、可用 `bench_engine.py` 对照。
 
 ## ⏭️ 后续路线（未立项，等用户点名）
 

@@ -37,6 +37,19 @@ roi = "on"
 #   off  = 关闭记忆（零召回零落档）
 mem = "auto"
 
+# 发动机档位（add-engine-profiles，v0.30.0）：换发动机（执行器+大脑+网关+key）只改这一个名字
+#   内置档：freefall（默认：freefall + qwen3.8-flash）/ freefall-max（同 freefall，大脑换 qwen4-max 慢而强）/
+#           skydive（官方/更强 computer-use agent 适配器，未安装安全返回 127）
+#   自定义档：在下方 [engines.名字] 写 executor / planner_model / planner_base_url / planner_key_env / skydive_cmd
+#   自检：python voice_bridge.py --list-engines        切换：--engine freefall-max 或这里写 engine = "..."
+#   优先级：显式命令行参数 > 发动机档 > 本文件顶层字段 > 内置默认
+# engine = "freefall-max"
+# [engines.我的新引擎]        # 例：接新厂商的 computer-use agent（换手零改语音层）
+# executor = "skydive"
+# planner_model = "qwen3.8-flash"
+# planner_base_url = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+# planner_key_env = "TOKEN_PLAN_API_KEY"
+
 # 执行器（手眼）适配器（decouple-executor-port）：默认 freefall；可换 skydive 升级适配器
 executor = "freefall"
 # skydive 升级适配器命令模板（add-skydive-executor-adapter；可选，{text} 占位）

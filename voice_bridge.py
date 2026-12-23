@@ -62,7 +62,8 @@ from cabin_memory import (build_memory as mem_build, record_task as mem_record_t
                           try_remember as mem_try_remember)
 from session_memory import WorkingMemory, WORKMEM_TURNS, WORKMEM_TTL_SEC
 from executors import (EXECUTORS, get_executor, available as executors_available,
-                       DEFAULT_PLANNER_MODEL, DEFAULT_PLANNER_BASE_URL, DEFAULT_PLANNER_KEY_ENV)
+                       DEFAULT_PLANNER_MODEL, DEFAULT_PLANNER_BASE_URL, DEFAULT_PLANNER_KEY_ENV,
+                       resolve_engine, engine_names, engine_report)
 from asr_providers import (create as create_asr_channel,
                            available as asr_available,
                            DEFAULT_REALTIME_MODEL, DEFAULT_STT_MODEL)
@@ -2342,10 +2343,21 @@ def apply_settings(args, cfg):
         args.mem = str(m).strip().lower()
         if args.mem not in ("auto", "full", "off"):
             args.mem = "auto"
-    # 执行器（decouple-executor-port）：手眼可插拔，默认 freefall
+    # 发动机档位（add-engine-profiles）：CLI --engine > bridge.toml engine > 空（旧逐项配置）
+    eng = getattr(args, "engine", None)
+    if eng is None:
+        eng = cfg.get("engine")
+    eng = str(eng or "").strip().lower() or None
+    try:
+        engd = resolve_engine(eng, cfg) if eng else None
+    except ValueError as e:
+        print(f"错误: {e}", flush=True)
+        raise SystemExit(1)
+    args.engine = engd["name"] if engd else ""
+    # 执行器（decouple-executor-port）：手眼可插拔，默认 freefall；档位可一键换执行器
     ex = getattr(args, "executor", None)
     if ex is None:
-        ex = cfg.get("executor", "freefall")
+        ex = (engd or {}).get("executor") or cfg.get("executor", "freefall")
     args.executor = str(ex).strip().lower() or "freefall"
     # 会话工作记忆（add-session-working-memory）：on|off 默认 on；轮数/有效期 CLI > toml > 默认
     wv = getattr(args, "workmem", None)
@@ -2396,19 +2408,23 @@ def apply_settings(args, cfg):
     except (TypeError, ValueError):
         args.asr_idle_reconnect = None
     # 规划模型（新 AI 接入）：model / 兼容网关 base_url / key 环境变量名；层2 语义判定跟随
+    # 优先级：CLI 显式 > 发动机档位 > bridge.toml 顶层 > 内置默认（add-engine-profiles）
     pm = getattr(args, "planner_model", None)
-    PLANNER_MODEL = str(pm or cfg.get("planner_model") or DEFAULT_PLANNER_MODEL).strip()
+    PLANNER_MODEL = str(pm or (engd or {}).get("planner_model") or cfg.get("planner_model")
+                        or DEFAULT_PLANNER_MODEL).strip()
     pb = getattr(args, "planner_base_url", None)
-    PLANNER_BASE_URL = str(pb or cfg.get("planner_base_url") or DEFAULT_PLANNER_BASE_URL).strip().rstrip("/")
+    PLANNER_BASE_URL = str(pb or (engd or {}).get("planner_base_url") or cfg.get("planner_base_url")
+                           or DEFAULT_PLANNER_BASE_URL).strip().rstrip("/")
     pk = getattr(args, "planner_key_env", None)
-    PLANNER_KEY_ENV = str(pk or cfg.get("planner_key_env") or DEFAULT_PLANNER_KEY_ENV).strip()
+    PLANNER_KEY_ENV = str(pk or (engd or {}).get("planner_key_env") or cfg.get("planner_key_env")
+                          or DEFAULT_PLANNER_KEY_ENV).strip()
     args.planner_model, args.planner_base_url, args.planner_key_env = (
         PLANNER_MODEL, PLANNER_BASE_URL, PLANNER_KEY_ENV)
     SEM_MODEL = PLANNER_MODEL
     SEM_URL = PLANNER_BASE_URL + "/chat/completions"
-    # skydive 升级适配器命令模板（可选；缺省用默认 CLI 契约）
+    # skydive 升级适配器命令模板（可选；缺省用默认 CLI 契约）；发动机档位可给
     if getattr(args, "skydive_cmd", None) is None:
-        args.skydive_cmd = cfg.get("skydive_cmd")
+        args.skydive_cmd = (engd or {}).get("skydive_cmd") or cfg.get("skydive_cmd")
     # Harness 编排（add-harness-orchestration）：on|off（默认 on）+ 播报出口 + trace 文件
     hv = getattr(args, "harness", None)
     if hv is None:
@@ -2539,7 +2555,8 @@ def apply_settings(args, cfg):
     return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
             "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
             "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi, "mem": args.mem,
-            "executor": args.executor, "workmem": args.workmem,
+            "executor": args.executor, "engine": getattr(args, "engine", ""),
+            "workmem": args.workmem,
             "workmem_turns": args.workmem_turns, "workmem_ttl": args.workmem_ttl,
             "asr": args.asr, "asr_model": args.asr_model,
             "realtime_model": args.realtime_model, "stt_model": args.stt_model,
@@ -2601,6 +2618,12 @@ def main():
     ap.add_argument("--mem", nargs="?", const="auto", choices=("auto", "full", "off"), default=None,
                     help="座舱记忆档位(默认 bridge.toml 或 auto)：auto=座舱库管家层L1~L3+背景底库L4仅显式意图；"
                          "full=背景底库也全查；off=关闭（旧 --mem 裸开关等价 auto）")
+    ap.add_argument("--engine", default=None, metavar="NAME",
+                    help="发动机档位(默认 bridge.toml engine 或空)：一个名字同时切执行器+规划模型+网关+key"
+                         "（内置 freefall / freefall-max / skydive；可在 bridge.toml [engines.名称] 自定义）；"
+                         "显式 CLI 参数仍覆盖档位；--list-engines 查看全部档位与就绪状态")
+    ap.add_argument("--list-engines", action="store_true",
+                    help="列出全部发动机档位与就绪自检（执行器/大脑/网关/key），打印后退出")
     ap.add_argument("--executor", default=None,
                     help="执行器/手眼适配(默认 bridge.toml 或 freefall)；可换 skydive 升级适配器")
     ap.add_argument("--skydive-cmd", default=None,
@@ -2699,9 +2722,17 @@ def main():
     ap.add_argument("--log-dir", default=os.path.join(HERE, "logs"), help="会话日志目录(默认 ./logs)")
     args = ap.parse_args()
     cfg, cfg_path = load_bridge_config()
+    if getattr(args, "list_engines", False):
+        print("[发动机] 可用档位（自检）：", flush=True)
+        print(engine_report(cfg, args), flush=True)
+        sys.exit(0)
     eff = apply_settings(args, cfg)
     if args.executor not in EXECUTORS:
         print(f"错误: 未知执行器 '{args.executor}'（可用: {', '.join(executors_available())}）"); sys.exit(1)
+    if getattr(args, "engine", ""):
+        print(f"[发动机] 档位={args.engine} 执行器={args.executor} 大脑={eff['planner_model']} "
+              f"网关={eff['planner_base_url']}（可换: {', '.join(engine_names(cfg))}；--list-engines 自检）",
+              flush=True)
     if not KEY and args.text is None and args.asr != "local":
         print("错误: TOKEN_PLAN_API_KEY 未设置（云端 ASR/规划需要；可用 --asr local 走本地识别）"); sys.exit(1)
     if not KEY and args.text is None and args.asr == "local" and args.executor == "freefall" \
@@ -2719,7 +2750,7 @@ def main():
               f"vad_thr={eff['vad_thr']} kws={eff['kws']} roi={eff['roi']} mem={eff['mem']} "
               f"asr={eff['asr']} planner={eff['planner_model']} "
               f"workmem={eff['workmem']}({eff['workmem_turns']}轮/{eff['workmem_ttl']:.0f}s) "
-              f"executor={eff['executor']} fast_cmd={eff['fast_cmd']} mouth={eff['mouth']} vp={eff['vp']} harness={eff['harness']} announce={ann_disp} "
+              f"engine={eff.get('engine') or '-'} executor={eff['executor']} fast_cmd={eff['fast_cmd']} mouth={eff['mouth']} vp={eff['vp']} harness={eff['harness']} announce={ann_disp} "
               f"eyes={eff['eyes']} watch={eff['watch']} ctx={eff['eyes_context']} "
               f"mailbox={eff['mailbox']}(max{eff['mailbox_max']}) "
               f"distill={eff['mem_distill']}({eff['distill_batch']}条/批) 停止词={eff['stop_words']}个", flush=True)

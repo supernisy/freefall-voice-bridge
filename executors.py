@@ -329,3 +329,88 @@ class SkydiveExecutor(Executor):
         bridge.last_actions = actions[-ACTION_TAG_KEEP:]
         print(f"  [执行完] 退出码 {rc} | 耗时 {time.time()-t0:.1f}s", flush=True)
         return rc
+
+
+# ============================================================
+# 3) 发动机档位（add-engine-profiles，v0.30.0）
+#    换发动机（执行器 + 大脑 + 网关 + key）只改一个档位名，语音层零改动
+# ============================================================
+_ENGINE_FIELDS = ("executor", "planner_model", "planner_base_url", "planner_key_env",
+                  "skydive_cmd", "note")
+DEFAULT_ENGINES = {
+    "freefall": {"executor": "freefall", "planner_model": DEFAULT_PLANNER_MODEL,
+                 "planner_base_url": DEFAULT_PLANNER_BASE_URL,
+                 "planner_key_env": DEFAULT_PLANNER_KEY_ENV,
+                 "note": "默认：freefall + qwen3.8-flash 快思考"},
+    "freefall-max": {"executor": "freefall", "planner_model": "qwen4-max",
+                     "planner_base_url": DEFAULT_PLANNER_BASE_URL,
+                     "planner_key_env": DEFAULT_PLANNER_KEY_ENV,
+                     "note": "同 freefall 但大脑换 qwen4-max（慢而强，视觉+工具调用）"},
+    "skydive": {"executor": "skydive", "planner_model": DEFAULT_PLANNER_MODEL,
+                "planner_base_url": DEFAULT_PLANNER_BASE_URL,
+                "planner_key_env": DEFAULT_PLANNER_KEY_ENV,
+                "note": "官方/更强 computer-use agent 适配器（未安装安全返回 127）"},
+}
+
+
+def _custom_engines(cfg):
+    raw = (cfg or {}).get("engines")
+    out = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                out[str(k).strip().lower()] = v
+    return out
+
+
+def engine_names(cfg=None):
+    """可用发动机档位名（内置 + bridge.toml [engines.<name>] 自定义，去重）。"""
+    names = list(DEFAULT_ENGINES)
+    for k in _custom_engines(cfg):
+        if k not in names:
+            names.append(k)
+    return names
+
+
+def resolve_engine(name, cfg=None):
+    """发动机档位 → dict（纯函数）。name 空 → None；未知档抛 ValueError（列可用档）。
+    返回 {name, executor, planner_model, planner_base_url, planner_key_env, skydive_cmd, note, source}。"""
+    key = str(name or "").strip().lower()
+    if not key:
+        return None
+    base = dict(DEFAULT_ENGINES.get(key) or {})
+    custom = _custom_engines(cfg).get(key)
+    if custom:
+        for f in _ENGINE_FIELDS:
+            if f in custom and custom[f] is not None:
+                base[f] = custom[f]
+    if not base:
+        raise ValueError("未知发动机档 '%s'（可用: %s）" % (name, ", ".join(engine_names(cfg))))
+    base.setdefault("executor", "freefall")
+    out = {f: base.get(f) for f in _ENGINE_FIELDS}
+    out["note"] = out.get("note") or ""
+    out["name"] = key
+    out["source"] = "bridge.toml[engines]" if custom else "内置"
+    return out
+
+
+def engine_report(cfg=None, args=None):
+    """发动机自检（多行文本）：每档的 执行器 / 大脑 / 网关就绪状态（注册、可执行文件、key）。"""
+    key_env = str(getattr(args, "planner_key_env", None) or (cfg or {}).get("planner_key_env")
+                  or DEFAULT_PLANNER_KEY_ENV)
+    lines = []
+    for nm in engine_names(cfg):
+        e = resolve_engine(nm, cfg)
+        ke = str(e.get("planner_key_env") or key_env)
+        key_ok = bool(os.environ.get(ke) or os.environ.get(DEFAULT_PLANNER_KEY_ENV))
+        ex = e.get("executor") or "freefall"
+        st = ["执行器✓" if ex in EXECUTORS else "执行器✗未注册"]
+        if ex == "skydive":
+            toks = split_cmd_template(e.get("skydive_cmd")) or list(DEFAULT_SKYDIVE_CMD)
+            st.append("可执行✓" if resolve_executable(toks[0]) else "可执行✗未安装")
+        st.append("key✓" if key_ok else "key✗未设")
+        note = (" · " + e["note"]) if e.get("note") else ""
+        lines.append("%-13s executor=%-8s 大脑=%-14s 网关=%s  %s%s" % (
+            nm, ex, e.get("planner_model") or DEFAULT_PLANNER_MODEL,
+            e.get("planner_base_url") or DEFAULT_PLANNER_BASE_URL, " ".join(st), note))
+    return "\n".join(lines)

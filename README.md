@@ -16,7 +16,7 @@
              dashscope（默认）= Token Plan 实时 WS（qwen-audio-3.0-realtime-plus + fun-asr 云端转写）
              local = 本地 SenseVoice-Small 离线（sherpa-onnx，CPU 无 key，增量复解滚字）
        ──► 车机式闸门（唤醒词 + 跟进窗口 + 停止词 + 指令邮箱：执行中排队/改口/停止清空，纯文本规则零 token）
-       ──► 执行器（executors.py 可插拔，默认 freefall：planner=qwen3.8-flash 可配置 视觉+toolcall，decider=local 规则零 token；可换 skydive 升级适配器）
+       ──► 执行器（executors.py 可插拔，默认 freefall：planner=qwen3.8-flash 可配置 视觉+toolcall，decider=local 规则零 token；可换 skydive 升级适配器；发动机档 --engine freefall|freefall-max|skydive 一个名字换 执行器+大脑+网关）
             └─ 截图固定 1280 长边档 + 变化门控（屏幕没变不截）+ ROI 裁剪（inspect 过哪块下轮只送哪块 + 320 缩略图）
        ──► 语音会话工作记忆（最近 5 轮任务+成败+动作摘要，进程内 ≤600B，指代锚点）
        ──► 座舱管家记忆（默认 auto）：座舱库自包含（管家 L1~L3 + 背景底库 L4，本机维护）+ 声纹身份过滤 + 预算控制
@@ -133,6 +133,21 @@ python voice_bridge.py --executor skydive --skydive-cmd "C:\Program Files\Skydiv
 - 环境透传 `SKYDIVE_API_KEY`（默认取规划 key）、`SKYDIVE_BASE_URL`（默认取 `planner_base_url`）；子进程挂 `bridge.proc` 供「停止」刹车 kill
 - **未安装也不崩**：找不到可执行文件时打印安装/配置指引并返回 127，不污染状态；默认执行器仍是 freefall
 - 配置：`bridge.toml` `skydive_cmd`（数组或字符串模板，含空格路径推荐数组）/ 命令行 `--skydive-cmd`（CLI > toml > 默认）
+
+### 发动机档位：换发动机只改一个名字（v0.30.0，`--engine`）
+
+「发动机」= 执行器 + 规划模型（大脑）+ 网关 + key。国产模型是现在的发动机，承认比不过前沿模型，但**换发动机必须只改配置、语音层零改动**：
+
+```bash
+python voice_bridge.py --list-engines              # 自检：每档的执行器/大脑/网关/key 就绪状态
+python voice_bridge.py --engine freefall-max       # 换档：同 freefall，大脑 qwen3.8-flash → qwen4-max（慢而强）
+python voice_bridge.py --engine skydive            # 换手：官方/更强 computer-use agent 适配器（未装安全 127）
+```
+
+- 内置三档：`freefall`（默认：freefall + qwen3.8-flash）/ `freefall-max`（qwen4-max，视觉+工具调用）/ `skydive`（升级适配器）
+- 自定义档：`bridge.toml` 写 `[engines.名字]` 的 `executor / planner_model / planner_base_url / planner_key_env / skydive_cmd`，`engine = "名字"` 或 `--engine 名字` 即整组生效
+- 优先级：**命令行显式参数（如 `--planner-model`/`--executor`）> 发动机档 > bridge.toml 顶层字段 > 内置默认**；未知档启动即报错列可用档；启动打印 `[发动机] 档位=… 执行器=… 大脑=…（可换: …）`
+- 验证：`test_engine_profiles.py` 29/29；真机 `--engine freefall-max --dry-run --text "打开记事本"` → `[执行中] 执行器=freefall 大脑=qwen4-max`，规划 `press win+r → type notepad → press return → done`；`--engine skydive` 未安装安全 127 不崩
 
 ### Harness 编排 + 分段耗时 + 离线评测（v0.13.0）
 
@@ -652,6 +667,8 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 语音会话工作记忆（v0.10.0，add-session-working-memory）：进程内最近 5 轮任务+成败+动作摘要，接住「再大一点/换一个/刚才那个」
 - [x] 输入层细分 + 新 AI 接入（v0.11.0，split-input-layer）：`AsrChannel` 契约、dashscope 云端 / local SenseVoice 本地通道、planner 模型/网关可配置
 - [x] skydive 升级适配器（v0.12.0，add-skydive-executor-adapter）：`SkydiveExecutor` 命令模板可配、JSONL 事件/动作摘要、缺失安全降级 127
+- [x] 发动机档位（v0.30.0，add-engine-profiles）：`--engine freefall|freefall-max|skydive` / `--list-engines` 自检 / `bridge.toml [engines.名字]` 自定义；CLI > 档位 > toml > 默认；`test_engine_profiles.py` 29/29
+- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-1 `add-pulse-sense` 流式看屏执行器 pulse · P0-2 `add-chat-act-stream` 对话与动手一条流 · P0-3 `add-midtask-redirect` 执行中真改口；P1 `add-owner-profile-slot` 画像槽 · `add-face-identity` 人脸身份 · `add-memory-auto-sync` 自动同步；P2 `add-desktop-shell` 桌面壳 · `add-confirm-gate` 确认闸 · `add-bench-suite` 基准评测
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 - [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
 - [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`
