@@ -200,5 +200,12 @@ greet = "off"
 lock_on_away = 0
 # 人脸识别余弦阈值（默认 0.32；score ≥ 阈值 = 主人，否则陌生人；SFace 官方对齐脸 0.363，未对齐裁剪略放宽）
 face_threshold = 0.32
+# 常驻桌面壳（add-desktop-shell，P2-1，v0.37.0）：给语音座舱一个能天天用的外形
+#   on  = 托盘图标（pystray 可选，缺失降级无托盘）+ 全局 Stop 热键 + 置顶半透明状态浮层
+#         （显示 状态 待命/在听/在想/在做/在说/已停止 + 当前任务一行，点 Stop 即停）
+#   off = 默认：纯控制台（零改动，不加载桌面壳模块）
+shell = "off"
+# 全局 Stop 热键（默认 ctrl+alt+space）：按下与喊「停」同一刹车路径；可写 ctrl+shift+s 等
+stop_hotkey = "ctrl+alt+space"
 # 编排 trace JSONL 路径（可选；留空时开日志则写 <log-dir>/traces.jsonl，--no-log 不写）
 # trace_file = "logs/traces.jsonl"

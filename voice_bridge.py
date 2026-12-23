@@ -78,6 +78,12 @@ import face_id as face_id_mod  # 人脸身份（add-face-identity）：SFace ONN
 import threading  # 人脸身份主动行为：锁屏倒计时线程 / 问候去抖锁
 
 GREET_DEBOUNCE_SEC = 10.0   # 主人到来问候去抖（10s 内不重复问候，add-face-identity）
+SHELL_STOP_HOLD_SEC = 1.5   # 桌面壳「已停止」保持显示时长（add-desktop-shell）
+
+
+def _raise_keyboard_interrupt():
+    """壳「退出」菜单：在事件循环回调里抛 KeyboardInterrupt，等价 Ctrl+C（走正常收尾）。"""
+    raise KeyboardInterrupt
 
 
 def _default_lock_workstation():
@@ -401,6 +407,9 @@ class Bridge:
         self._echo_guard = None      # 播报文本账本（add-echo-guard：拼音级回声/双讲判定，惰性建）
         self._echo_block_logged = False   # 本轮已打印过 [回声拦截]
         self._echo_replace_logged = False  # 本轮已打印过 [双讲]（播后剥离）
+        # 常驻桌面壳（add-desktop-shell）：--shell on 时 run() 开头启动，off 时保持 None 零开销
+        self.shell = None
+        self._shell_stop_hold_until = 0.0  # 「已停止」展示保持截止（避免立刻被 idle 覆盖）
         self._init_harness()
 
     def _init_harness(self):
@@ -668,6 +677,7 @@ class Bridge:
         sentence_iter（add-mouth-token-stream）：生成侧句子流口播——TTS 出口走 say_stream 边收句边合成边播，
         on_partial 实时刷新回声比对文本；非 TTS 出口拼整段再播；生成异常/空 → 同一播报段回退固定文案 text。"""
         spoken = ""
+        self._set_shell("speaking", getattr(self, "last_task_text", "") or None)
         with trace.stage("broadcast") as sp:
             ann = self._announcer_obj()
             audible = bool(getattr(ann, "audible", False))
@@ -946,16 +956,126 @@ class Bridge:
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
             print(f"  [刹车] {reason} → 已终止当前任务", flush=True)
+            self._shell_show_stopped()
             return True
         prep = getattr(self, "_prep_cancel", None)
         if prep is not None and not prep.is_set():
             prep.set()
             print(f"  [刹车] {reason} → 已取消待执行任务", flush=True)
+            self._shell_show_stopped()
             return True
         if chat_cancelled:
             print(f"  [刹车] {reason} → 已取消实时对话任务", flush=True)
+            self._shell_show_stopped()
             return True
         print(f"  [提示] {reason}（当前没有任务在执行）", flush=True)
+        return False
+
+    # ---- 常驻桌面壳（add-desktop-shell）：状态回调 / 热键与浮层 Stop 同路径 ----
+
+    def _shell_on(self):
+        return str(getattr(self.args, "shell", "off") or "off").strip().lower() == "on"
+
+    def _start_shell(self):
+        """--shell on 时启动托盘/浮层/全局热键；任何缺失/异常只打印并降级，不影响主流程。"""
+        if not self._shell_on() or getattr(self, "shell", None) is not None:
+            return getattr(self, "shell", None)
+        try:
+            import shell as shell_mod  # 仅 on 时加载：--shell off 不 import 本模块也不 import tkinter
+        except Exception as e:
+            print(f"[壳] 桌面壳模块加载失败（{type(e).__name__}: {e}）→ 跳过", flush=True)
+            return None
+        try:
+            opts = dict(getattr(self, "_shell_opts", None) or {})
+            ctrl = shell_mod.start_shell(
+                self, hotkey=getattr(self.args, "stop_hotkey", None) or shell_mod.DEFAULT_HOTKEY,
+                log_dir=getattr(self.args, "log_dir", "logs"), **opts)
+        except Exception as e:
+            print(f"[壳] 桌面壳启动失败（{type(e).__name__}: {e}）→ 继续无壳运行", flush=True)
+            self.shell = None
+            return None
+        self.shell = ctrl
+        return ctrl
+
+    def _stop_shell(self):
+        ctrl = getattr(self, "shell", None)
+        if ctrl is not None:
+            try:
+                ctrl.stop()
+            except Exception:
+                pass
+        self.shell = None
+
+    def _set_shell(self, state, task=None):
+        """把状态推给桌面壳（未开/已停 → 直接返回）。壳异常绝不影响主流程。"""
+        ctrl = getattr(self, "shell", None)
+        if ctrl is None:
+            return
+        if state in ("idle", "listening") and time.time() < getattr(self, "_shell_stop_hold_until", 0.0):
+            return  # 「已停止」展示保持期内不被立刻覆盖
+        try:
+            ctrl.set_state(state, task)
+        except Exception:
+            pass
+
+    def _shell_voice_mode(self):
+        """语音/实时对话（有麦克风）→ 空闲态显示「在听」；纯文字模式显示「待命」。"""
+        return getattr(self.args, "text", None) is None
+
+    def _shell_idle(self):
+        """任务收尾回空闲态（邮箱还有接力任务/仍在执行 → 不回）。"""
+        if getattr(self, "busy", False):
+            return
+        try:
+            if len(self.mailbox) > 0:
+                return
+        except Exception:
+            pass
+        self._set_shell("listening" if self._shell_voice_mode() else "idle", "")
+
+    def _shell_show_stopped(self, reason=""):
+        """刹车成功：浮层显示「已停止」并保持 SHELL_STOP_HOLD_SEC 再回空闲。"""
+        self._shell_stop_hold_until = time.time() + SHELL_STOP_HOLD_SEC
+        self._set_shell("stopped", reason or None)
+        loop = getattr(self, "loop", None)
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_later(SHELL_STOP_HOLD_SEC + 0.05, self._shell_after_hold)
+            except Exception:
+                pass
+
+    def _shell_after_hold(self):
+        if time.time() < getattr(self, "_shell_stop_hold_until", 0.0):
+            return
+        self._shell_idle()
+
+    def request_stop_threadsafe(self, reason="热键 Stop"):
+        """全局热键/浮层 Stop 入口（任意线程可调）：与喊「停」同一路径（stop_task）。"""
+        loop = getattr(self, "loop", None)
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self.stop_task(reason)))
+                return True
+            except Exception:
+                pass
+        try:
+            if self.proc and self.proc.poll() is None:
+                self.proc.kill()
+                return True
+        except Exception:
+            pass
+        return False
+
+    def request_quit_threadsafe(self):
+        """托盘「退出座舱」：向事件循环注入 KeyboardInterrupt，等价 Ctrl+C 正常收尾。"""
+        loop = getattr(self, "loop", None)
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(_raise_keyboard_interrupt)
+                return True
+            except Exception:
+                pass
+        self.quit_requested = True
         return False
 
     # ---- 短指令快路径（add-fast-command-path）：5 类确定短命令本地直办，其余回退原执行器 ----
@@ -1553,6 +1673,7 @@ class Bridge:
                 print("  [提示] 已取消待执行任务（尚未开始执行）", flush=True)
                 return
             print(f"[听懂] {cleaned}", flush=True)
+            self._set_shell("thinking", cleaned)
             # 眼睛（add-eyes-ambient-vision）：--eyes on + 句首观察指令 → 抓一帧摄像头(+屏幕)视觉问答
             # 声纹已通过；不召回/不落档记忆库、不执行桌面操作（不污染记忆）；--eyes off 时不进入
             if getattr(self.args, "eyes", "off") == "on" and eyes_mod.is_eyes_request(cleaned):
@@ -1702,6 +1823,7 @@ class Bridge:
                 self._redirect_count = 0
             self.t0 = time.time()
             self.last_actions = []
+            self._set_shell("acting", cleaned)
             rc = 1
             cancelled = False
             try:
@@ -1781,6 +1903,7 @@ class Bridge:
                 self._prep_cancel = None
             if own_trace:
                 self._h().finish(trace)
+            self._shell_idle()  # 桌面壳：本轮收尾回空闲态（邮箱有待接力/仍在执行则保持）
             self._kick_mailbox()  # 指令邮箱：任务结束（含取消/失败）后接力排队的话
 
     async def _invoke_run_task(self, cleaned, src, trace):
@@ -1903,6 +2026,14 @@ class Bridge:
         """执行器 + 记忆档位横幅（语音模式与文字模式共用，口径一致）。"""
         ex = get_executor(self.args.executor)
         print(f"[执行器] {ex.name}（可插拔；能力: {', '.join(sorted(ex.capabilities)) or '基础'}）", flush=True)
+        if self._shell_on():
+            try:
+                import shell as shell_mod
+                _hk = shell_mod.hotkey_display(getattr(self.args, "stop_hotkey", "") or shell_mod.DEFAULT_HOTKEY)
+            except Exception:
+                _hk = str(getattr(self.args, "stop_hotkey", "") or "ctrl+alt+space")
+            print(f"[壳] 桌面壳=开：Stop 热键 {_hk} 随时刹停（同喊「停」）；置顶半透明浮层显示 状态+当前任务，"
+                  f"点 Stop 即停；托盘图标=pystray（可选，缺失降级无托盘）", flush=True)
         if self._fast_cmd_on():
             print(f"[快路径] 开：{fast_cmd.describe()}（--fast-cmd off 关闭）", flush=True)
         else:
@@ -2220,6 +2351,17 @@ class Bridge:
         return "z" if isinstance(p, dict) and p.get("as_mu") is not None else "sim"
 
     async def run(self):
+        """会话入口：--shell on 先起桌面壳，会话结束（含异常/Ctrl+C/托盘退出）一定收回。"""
+        self.loop = asyncio.get_running_loop()
+        self._start_shell()
+        if getattr(self, "shell", None) is not None:
+            self._shell_idle()
+        try:
+            await self._run_main()
+        finally:
+            self._stop_shell()
+
+    async def _run_main(self):
         self.loop = asyncio.get_running_loop()
         # 实时语音对话模式（add-realtime-chat）：独立音频通道，不走唤醒门/ASR/planner 主循环
         if str(getattr(self.args, "chat", "off") or "off").lower() == "realtime":
@@ -2959,6 +3101,15 @@ def apply_settings(args, cfg):
     distill_mod.configure(enabled=(args.mem_distill == "on"), batch=args.distill_batch,
                           queue=args.distill_queue, model=PLANNER_MODEL,
                           base_url=PLANNER_BASE_URL, key_env=PLANNER_KEY_ENV)
+    # 常驻桌面壳（add-desktop-shell）：on|off 默认 off（不改变旧流程）；Stop 热键默认 ctrl+alt+space
+    shv = getattr(args, "shell", None)
+    if shv is None:
+        shv = cfg.get("shell", "off")
+    args.shell = "on" if str(shv).strip().lower() in ("on", "true", "1", "yes", "开") else "off"
+    hk = getattr(args, "stop_hotkey", None)
+    if hk is None:
+        hk = cfg.get("stop_hotkey", "ctrl+alt+space")
+    args.stop_hotkey = str(hk or "ctrl+alt+space").strip() or "ctrl+alt+space"
     return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
             "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
             "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi, "mem": args.mem,
@@ -2993,7 +3144,8 @@ def apply_settings(args, cfg):
             "chat_aec": getattr(args, "chat_aec", "on"),
             "chat_tasks": getattr(args, "chat_tasks", "async"),
             "mem_distill": args.mem_distill, "distill_batch": args.distill_batch,
-            "distill_queue": args.distill_queue}
+            "distill_queue": args.distill_queue,
+            "shell": args.shell, "stop_hotkey": args.stop_hotkey}
 
 def main():
     ap = argparse.ArgumentParser()
@@ -3148,6 +3300,11 @@ def main():
                     help="蒸馏队列多少条触发一次批量蒸馏(默认 bridge.toml 或 8)")
     ap.add_argument("--distill-queue", default=None,
                     help="蒸馏队列 JSONL 路径(默认 ~/.freefall-bridge/distill_queue.jsonl)")
+    ap.add_argument("--shell", choices=("on", "off"), default=None,
+                    help="常驻桌面壳(默认 bridge.toml 或 off)：on=托盘图标(pystray 可选)+全局 Stop 热键"
+                         "+置顶半透明状态浮层（显示 状态+当前任务，点 Stop 即停）；off=纯控制台（零改动）")
+    ap.add_argument("--stop-hotkey", default=None,
+                    help="桌面壳全局 Stop 热键(默认 bridge.toml 或 ctrl+alt+space)：如 ctrl+alt+space / ctrl+shift+s")
     ap.add_argument("--trace-file", default=None,
                     help="编排 trace JSONL 路径(默认：开日志时写 <log-dir>/traces.jsonl；--no-log 则不写)")
     ap.add_argument("--no-log", action="store_true", help="关闭会话日志落盘")
@@ -3187,6 +3344,7 @@ def main():
               f"fast_cmd={eff['fast_cmd']} mouth={eff['mouth']} vp={eff['vp']} harness={eff['harness']} announce={ann_disp} "
               f"eyes={eff['eyes']} watch={eff['watch']} ctx={eff['eyes_context']} "
               f"mailbox={eff['mailbox']}(max{eff['mailbox_max']}) "
+              f"shell={eff.get('shell', 'off')}({eff.get('stop_hotkey', '-')}) "
               f"distill={eff['mem_distill']}({eff['distill_batch']}条/批) 停止词={eff['stop_words']}个", flush=True)
     try:
         asyncio.run(Bridge(args).run())

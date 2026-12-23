@@ -450,6 +450,24 @@ python mem_sync.py uninstall-task
 - **退出码**：0 成功（含无变更/锁跳过）｜1 执行或写盘失败｜2 配置或参数错误
 - `test_memory_auto_sync.py` **119/119**（临时两库+临时 sync 目录；off 零写入 / add-only 只写 add / 锁互斥 / 审计轮转 / 失败可追溯 / 幂等 / CLI / 计划任务命令；不碰真实库）
 
+### 常驻桌面壳：托盘 + 全局 Stop 热键 + 置顶半透明浮层（v0.37.0，`shell.py`，`--shell on`）
+
+给语音座舱一个能天天用的外形（对标 SkyDive 常驻 App），全部本机、不新增必装依赖：
+
+```bash
+python voice_bridge.py --shell on                 # 浮层 + 全局 Stop 热键（Ctrl+Alt+Space）+ 托盘（若装 pystray）
+python voice_bridge.py --shell on --stop-hotkey ctrl+shift+s
+python voice_bridge.py --text - --shell on --dry-run   # 冒烟：启动浮层/热键，空行即退出
+```
+
+- **浮层**（tkinter 内置，独立线程）：屏幕右下角置顶、半透明（alpha 0.86）、无边框可拖动；显示 圆点 + 状态（待命/在听/在想/在做/在说/已停止）+ 当前任务一行（≤24 字）+ 「■ 停」按钮（点击=喊「停」同一刹车路径）
+- **全局 Stop 热键**：纯 ctypes `RegisterHotKey` + 消息轮询（不依赖 `keyboard` 等第三方库），默认 `ctrl+alt+space`；按下 → `Bridge.request_stop_threadsafe` → `stop_task`（kill 子进程 + 清空邮箱 + 浮层「已停止」保持 1.5s）；热键被占用时打印原因并降级
+- **托盘**：`pystray` 可选依赖；菜单 听（回到在听）/ 停（立刻刹车）/ 状态 / 打开日志目录 / 退出座舱（等价 Ctrl+C 正常收尾）；未安装时自动降级无托盘（热键/浮层照常）
+- **单实例锁**：Windows 命名 mutex `Local\FreefallCockpitShell`（非 Windows 锁文件 + pid 判活）；已有实例时只打印提示、不启动壳、主流程照常（避免双开抢麦克风）
+- **状态钩子**：任务过闸门→在想（带任务文本）；进执行→在做；播报→在说；任务收尾→在听（语音/实时对话）或待命（纯文字）；刹车→已停止
+- **零改动**：`--shell off`（默认）不加载 `shell.py`、不 import tkinter/pystray；`bridge.toml` 可配 `shell = "on"` / `stop_hotkey`
+- 测试：`test_desktop_shell.py` **100/100**（全部假工厂不弹窗；真实命名锁 / 热键解析 / 降级路径 / 桥状态链 / run() 收尾）；真机冒烟 `--shell on --text -` 启动浮层与热键成功、退出无 Tcl 报错；ctypes 模拟 Ctrl+Alt+F12 实测热键回调命中
+
 ### 眼睛：摄像头看人 / 看页面（v0.18.0，`eyes.py` + `--eyes on`）
 
 给电脑装上「定点观察」的眼睛——只在显式说「看看我 / 看看屏幕 / 用眼睛看一下」时才按需抓一帧（不常驻、不录视频、不落盘、不污染记忆）：
@@ -737,7 +755,7 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 主人画像常驻槽（v0.34.0，add-owner-profile-slot）：`cabin_memory.py` L0 `owner_profile.md`（原子写 ≤600B）+ `profile_text` `[主人]` 段每轮必带（独立 200B，`--mem off`/guest 不注入）+ 口述「记住我叫…/以后叫我…/我习惯…/我喜欢…/我不吃…/我对…过敏」写画像不执行不落 L3 + CLI `profile show|edit|set`；`test_owner_profile.py` 53/53
 - [x] 对话与动手一条流（v0.32.0，add-chat-act-stream）：实时对话 `desktop_task` 异步回执「收到，我开始做了」+ 后台执行 + `[任务进展]/[任务完成]/[任务失败]` 旁白口语播报（忙时排队）+ AEC 插话取消任务不再播报；`--chat-tasks async|sync`（默认 async）；`test_realtime_chat.py` 165/165
 - [x] 执行中真改口·续做（v0.33.0，add-midtask-redirect）：`command_mailbox.amend` 拼「原任务+改口+当前屏幕状态继续」；`Bridge.last_task_text`/`_redirect_count`，刹停旧任务后续做、trace `改口续做`、`[改口] 承接` 日志；连续改口 >3 次降级普通排队；`test_mailbox_redirect.py` 29/29
-- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · P1-2 face-identity 人脸身份 ✅ · P1-3 memory-auto-sync 自动同步 ✅；P2 `add-desktop-shell` 桌面壳 · `add-confirm-gate` 确认闸 · `add-bench-suite` 基准评测
+- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · P1-2 face-identity 人脸身份 ✅ · P1-3 memory-auto-sync 自动同步 ✅；P2-1 `add-desktop-shell` 桌面壳 ✅ · P2-2 `add-confirm-gate` 确认闸 · P2-3 `add-bench-suite` 基准评测
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 - [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
 - [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`
