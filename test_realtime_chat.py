@@ -1,6 +1,7 @@
 """realtime_chat.py 离线单测：事件解析 / 会话协议 / 防回声门 / 播放队列 / 主机全链路（全不过网）。"""
 import asyncio
 import json
+import threading
 import time
 
 import realtime_chat as rc
@@ -259,6 +260,8 @@ class FakeChat:
         self.connected = False
         self.closed = False
         self.cancelled = 0
+        self.texts = []
+        self.req_resp = 0
 
     async def connect(self):
         self.connected = True
@@ -270,6 +273,12 @@ class FakeChat:
 
     async def send_function_result(self, call_id, output, trigger_response=True):
         self.results.append((call_id, output, trigger_response))
+
+    async def send_user_text(self, text, trigger_response=True):
+        self.texts.append((text, trigger_response))
+
+    async def request_response(self):
+        self.req_resp += 1
 
     async def cancel_response(self):
         self.cancelled += 1
@@ -560,6 +569,204 @@ async def _ret(x):
 
 asyncio.run(test_cancel())
 
+# ---------------------------------------------------------------- §10 对话与动手一条流（add-chat-act-stream）
+print("== §10 异步任务 + 进度播报 + 打断取消（add-chat-act-stream）==")
+
+
+async def test_async_tasks():
+    # (a) 立即回执不阻塞、忙时不抢话、空闲后 ack → 完成播报
+    chat = FakeChat()
+    spk = _StubSpeaker()
+    spk._busy = False
+    logs = []
+
+    async def on_task_async(call_id, task):
+        time.sleep(0.35)
+        return {"ok": True, "result": f"已完成：{task}"}
+
+    host = rc.RealtimeChatHost(chat, speaker=spk, gate=rc.EchoGate(tail_sec=0.0),
+                               on_task_async=on_task_async,
+                               log=lambda *a, **k: logs.append("".join(str(x) for x in a)))
+    host._stop = False
+    pump = asyncio.create_task(host._pump_loop())
+    await host.handle_event({"type": "response_started"})   # 模型正在生成带工具调用的回答
+    t0 = time.monotonic()
+    await host.handle_event({"type": "function_call", "call_id": "c1", "name": "desktop_task",
+                             "arguments": '{"task":"打开计算器"}'})
+    dt = time.monotonic() - t0
+    check(dt < 0.15, f"function_call 立刻返回不阻塞（{dt * 1000:.0f}ms）")
+    eq(len(chat.results), 1, "立刻回一次 function_call_output")
+    check("started" in chat.results[0][1] and chat.results[0][2] is False,
+          "回执 status=started 且 trigger_response=False（不抢着 response.create）")
+    check(any("[做事] 任务" in s for s in logs), "日志打印 [做事] 任务")
+    eq(host.stats["task_calls"], 1, "task_calls 计数")
+    await asyncio.sleep(0.08)
+    eq(chat.req_resp, 0, "模型忙时不抢 response.create")
+    await host.handle_event({"type": "response_done"})
+    await asyncio.sleep(0.08)
+    eq(chat.req_resp, 1, "空闲后发 response.create 让模型说「收到」")
+    check(not chat.texts, "任务还没完成，不提前播报")
+    await host.handle_event({"type": "response_started"})
+    await host.handle_event({"type": "response_done"})
+    await asyncio.sleep(0.5)
+    eq(host.stats["task_done"], 1, "任务完成计数 task_done=1")
+    check(len(chat.texts) == 1 and chat.texts[0][0].startswith("[任务完成]"), "完成事件 → [任务完成] 旁白")
+    check("已完成：打开计算器" in chat.texts[0][0] and chat.texts[0][1] is True,
+          "旁白带结果且触发回答")
+    check(any("[做事·完]" in s for s in logs), "日志打印 [做事·完]")
+    await host.handle_event({"type": "response_done"})
+    host.stop()
+    pump.cancel()
+    try:
+        await pump
+    except (asyncio.CancelledError, Exception):
+        pass
+
+    # (b) 进度事件忙时排队 + 失败文案
+    chat2 = FakeChat()
+    spk2 = _StubSpeaker()
+    spk2._busy = False
+    hold = {"host": None}
+    release = threading.Event()
+
+    async def on_task_async2(call_id, task):
+        await asyncio.sleep(0.02)
+        hold["host"].post_task_event({"type": "task_progress", "text": "计算器已打开"})
+        while not release.is_set():
+            await asyncio.sleep(0.02)
+        return {"ok": False, "error": "没算出结果"}
+
+    host2 = rc.RealtimeChatHost(chat2, speaker=spk2, gate=rc.EchoGate(tail_sec=0.0),
+                                on_task_async=on_task_async2, log=lambda *a, **k: None)
+    hold["host"] = host2
+    host2._stop = False
+    pump2 = asyncio.create_task(host2._pump_loop())
+    await host2.handle_event({"type": "function_call", "call_id": "c9", "name": "desktop_task",
+                              "arguments": '{"task":"算 2×5"}'})
+    await host2.handle_event({"type": "response_started"})  # 模拟「收到」回答中
+    await asyncio.sleep(0.15)
+    check(not chat2.texts, "模型回答中：进度事件排队不打断")
+    await host2.handle_event({"type": "response_done"})
+    await asyncio.sleep(0.08)
+    eq(chat2.req_resp, 1, "先发「收到」回执的 response.create")
+    eq(len(chat2.texts), 0, "进度事件等 ack 回答结束再播")
+    await host2.handle_event({"type": "response_done"})
+    await asyncio.sleep(0.08)
+    eq(len(chat2.texts), 1, "空闲后播报进度")
+    check(chat2.texts[0][0].startswith("[任务进展]") and "计算器已打开" in chat2.texts[0][0],
+          "进度旁白 [任务进展]")
+    await host2.handle_event({"type": "response_done"})
+    release.set()
+    await asyncio.sleep(0.2)
+    eq(host2.stats["task_done"], 1, "失败的任务也计入完成事件")
+    check(len(chat2.texts) == 2 and chat2.texts[1][0].startswith("[任务失败]")
+          and "没算出结果" in chat2.texts[1][0], "失败 → [任务失败] 旁白带原因")
+    await host2.handle_event({"type": "response_done"})
+    host2.stop()
+    pump2.cancel()
+    try:
+        await pump2
+    except (asyncio.CancelledError, Exception):
+        pass
+
+    # (c) 任务进行中 AEC 打断 → on_cancel_task 1 次 + 取消后不播报
+    chat3 = FakeChat()
+    spk3 = _StubSpeaker()
+    spk3._busy = False
+    logs3 = []
+    cancels = {"n": 0}
+    gate_ev = threading.Event()
+
+    def on_cancel():
+        cancels["n"] += 1
+
+    def on_task_async3(call_id, task):
+        gate_ev.wait(2.0)
+        return {"ok": True, "result": "不该被播报"}
+
+    host3 = rc.RealtimeChatHost(chat3, speaker=spk3, gate=rc.EchoGate(tail_sec=0.0),
+                                on_task_async=on_task_async3, on_cancel_task=on_cancel,
+                                log=lambda *a, **k: logs3.append("".join(str(x) for x in a)))
+    host3._stop = False
+    pump3 = asyncio.create_task(host3._pump_loop())
+    await host3.handle_event({"type": "response_started"})
+    await host3.handle_event({"type": "function_call", "call_id": "c3", "name": "desktop_task",
+                              "arguments": '{"task":"下载大文件"}'})
+    await asyncio.sleep(0.06)
+    eq(cancels["n"], 0, "任务进行中尚未取消")
+    host3._do_barge_in({"delay_ms": 1940, "erle_db": 26.0, "ratio": 0.05})
+    eq(cancels["n"], 1, "AEC 打断 → on_cancel_task 调 1 次")
+    eq(host3.stats["task_cancelled"], 1, "task_cancelled 计数")
+    check(host3._active_task is None, "打断后无进行中任务")
+    check(any("取消进行中的任务" in s for s in logs3), "日志打印取消进行中的任务")
+    host3.post_task_event({"type": "task_progress", "text": "迟到的进展"})
+    check(not host3._task_events, "取消后迟到的进展事件被丢弃")
+    gate_ev.set()
+    await asyncio.sleep(0.2)
+    eq(host3.stats["task_done"], 0, "被取消的任务完成结果不播报")
+    check(not chat3.texts, "被取消任务没有旁白")
+    eq(chat3.req_resp, 0, "取消后 ack 也不发了")
+    check(chat3.cancelled >= 1, "打断发 response.cancel")
+    host3._do_barge_in()
+    eq(cancels["n"], 1, "无进行中任务时再次打断不重复调 on_cancel_task")
+    host3.stop()
+    pump3.cancel()
+    try:
+        await pump3
+    except (asyncio.CancelledError, Exception):
+        pass
+
+    # (d) 不传 on_task_async → 旧同步阻塞路径不变
+    chat4 = FakeChat()
+
+    def sync_task(name, args):
+        time.sleep(0.15)
+        return json.dumps({"ok": True, "result": "同步完成"}, ensure_ascii=False)
+
+    host4 = rc.RealtimeChatHost(chat4, speaker=_StubSpeaker(), gate=rc.EchoGate(tail_sec=0.0),
+                                on_task=sync_task, log=lambda *a, **k: None)
+    t0 = time.monotonic()
+    await host4.handle_event({"type": "function_call", "call_id": "s1", "name": "desktop_task",
+                              "arguments": '{"task":"x"}'})
+    elapsed = time.monotonic() - t0
+    eq(len(chat4.results), 1, "sync 模式直接回传结果")
+    check("同步完成" in chat4.results[0][1] and chat4.results[0][2] is True,
+          "sync 结果作为 function 输出并触发回答")
+    check(elapsed >= 0.13, f"sync 模式阻塞等待任务完成（{elapsed * 1000:.0f}ms）")
+    check(not chat4.texts and chat4.req_resp == 0, "sync 模式不用旁白/额外 response.create")
+
+
+asyncio.run(test_async_tasks())
+
+# ---------------------------------------------------------------- §11 voice_bridge --chat-tasks 配置
+print("== §11 voice_bridge --chat-tasks 配置合并 ==")
+try:
+    import types
+    import voice_bridge as vb
+
+    def mkargs_chat(**kw):
+        base = dict(wake=None, followup_sec=None, wake_join_sec=None, stop_words=None, vad_thr=None,
+                    engine=None, executor=None, planner_model=None, planner_base_url=None,
+                    planner_key_env=None, skydive_cmd=None, chat=None, chat_model=None,
+                    chat_voice=None, chat_aec=None, chat_tasks=None)
+        base.update(kw)
+        return types.SimpleNamespace(**base)
+
+    a = mkargs_chat()
+    eff = vb.apply_settings(a, {})
+    check(a.chat_tasks == "async" and eff["chat_tasks"] == "async", "默认 chat_tasks=async 且进摘要")
+    a = mkargs_chat()
+    vb.apply_settings(a, {"chat_tasks": "sync"})
+    check(a.chat_tasks == "sync", "bridge.toml chat_tasks=sync 生效")
+    a = mkargs_chat(chat_tasks="async")
+    vb.apply_settings(a, {"chat_tasks": "sync"})
+    check(a.chat_tasks == "async", "CLI --chat-tasks async > bridge.toml")
+    a = mkargs_chat()
+    vb.apply_settings(a, {"chat_tasks": "wat"})
+    check(a.chat_tasks == "async", "非法值回退 async")
+except Exception as e:
+    check(False, f"配置测试异常：{type(e).__name__}: {e}")
+
 # ---------------------------------------------------------------- §7 源码接线断言（桥接参数）
 print("== §7 voice_bridge 接线（等桥接完成后生效）==")
 try:
@@ -572,8 +779,14 @@ try:
         check("realtime_chat" in src, "voice_bridge 引入 realtime_chat")
         check("--chat-aec" in src and "echo_cancel" in src, "voice_bridge 有 --chat-aec 并引入 echo_cancel")
         check("BargeInAec" in src and "aec=" in src, "voice_bridge 把 AEC 接进 RealtimeChatHost")
+        check("--chat-tasks" in src and "chat_tasks" in src, "voice_bridge 有 --chat-tasks 与配置合并")
+        check("_chat_on_task_async" in src and "_chat_cancel_task" in src,
+              "voice_bridge 接异步任务回调与打断取消回调")
     else:
         print("  (跳过：桥接未接线)")
+    src_rc = open("realtime_chat.py", encoding="utf-8").read()
+    check("on_task_async" in src_rc and "post_task_event" in src_rc and "on_cancel_task" in src_rc,
+          "realtime_chat 有异步任务/事件投递/取消回调")
 except OSError:
     pass
 

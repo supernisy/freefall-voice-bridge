@@ -17,6 +17,10 @@ WebSocket 实时会话，把麦克风 16k PCM 持续推给模型，模型自己�
   - RealtimeChatHost：把上面拼起来——喂麦、收事件、打印 [你]/[电脑]、播放、function call；
     传入 aec（echo_cancel.BargeInAec）时，扬声器忙的窗口内麦克风帧改送本地 AEC 不上云，
     命中双讲 → 停播 + cancel_response() 取消这轮回答（--chat-aec，v0.29.0 全双工打断）；
+    传入 on_task_async 时（--chat-tasks async，v0.32.0 对话与动手一条流）：desktop_task 立刻回
+    function_call_output（status=started）并后台跑任务，post_task_event 入队的 [任务进展]/[任务完成]
+    由 pump 循环在模型空闲时用 conversation.item.create + response.create 让它口语播报；
+    任务进行中 AEC 打断 → on_cancel_task 回调（取消任务）且不再播报该任务后续事件；
   - DESKTOP_TOOL：desktop_task 工具定义——聊天中主人要操作电脑时，模型调它把原话交给
     现有电脑座舱任务链路（planner/执行器/记忆），结果回给模型由模型口语播报。
 
@@ -49,7 +53,10 @@ DEFAULT_INSTRUCTIONS = (
     "2) 主人要你操作电脑（打开/关闭应用、截图、桌面点击等）时，调用 desktop_task 工具，"
     "把主人原话作为 task 传入；拿到结果后用一句口语告诉主人结果。闲聊与一般问答不要调用工具。\n"
     "3) 这是多轮对话，结合上文理解「它」「那个」「再大一点」这类指代。\n"
-    "4) 不确定的事如实说，不要编造做了没做的事。"
+    "4) 不确定的事如实说，不要编造做了没做的事。\n"
+    "5) 任务由后台异步执行时，你会先收到「收到，我开始做了」的提示；之后系统会发来以"
+    "「[任务进展]」「[任务完成]」「[任务失败]」开头的消息，收到后用一句口语自然告诉主人进展或结果，"
+    "不要重复念前缀，也不要假装是你亲手做的。"
 )
 
 DESKTOP_TOOL = {
@@ -239,6 +246,20 @@ class RealtimeChat:
         if trigger_response:
             await self.send_event({"type": "response.create"})
 
+    async def send_user_text(self, text, trigger_response=True):
+        """注入一条 role=user 的文本消息（任务进展/完成旁白），可选让模型接着说。"""
+        await self.send_event({
+            "type": "conversation.item.create",
+            "item": {"type": "message", "role": "user",
+                     "content": [{"type": "input_text", "text": str(text)}]},
+        })
+        if trigger_response:
+            await self.send_event({"type": "response.create"})
+
+    async def request_response(self):
+        """让模型针对当前上下文说一轮（模型空闲时由 pump 循环发）。"""
+        await self.send_event({"type": "response.create"})
+
     async def cancel_response(self):
         """打断（barge-in）：取消正在进行中的回答（服务端结束后回 response.done）。"""
         await self.send_event({"type": "response.cancel"})
@@ -404,11 +425,15 @@ class PcmSpeaker:
         self._thread = None
 
 
+ANNOUNCE_TIMEOUT_SEC = 20.0   # 播报后等 response.done 的兜底超时（防止偶发丢事件卡住播报队列）
+
+
 class RealtimeChatHost:
     """实时对话主机：麦克风喂入 → WS → 播放/打印/任务工具调用。桥只用 start/feed_mic/run/stop。"""
 
     def __init__(self, chat, speaker=None, gate=None, on_task=None,
-                 on_user_text=None, on_assistant_text=None, log=None, aec=None):
+                 on_user_text=None, on_assistant_text=None, log=None, aec=None,
+                 on_task_async=None, on_cancel_task=None):
         self.chat = chat
         self.speaker = speaker or PcmSpeaker()
         self.gate = gate or EchoGate()
@@ -416,7 +441,9 @@ class RealtimeChatHost:
         if aec is not None and getattr(self.speaker, "on_ref", None) is None:
             # 播放器每播一块就把参考信号推给 AEC（声卡实际播出的 24k → AEC 内部转 16k 对齐）
             self.speaker.on_ref = aec.push_ref
-        self.on_task = on_task                 # async/sync (name, args) -> str
+        self.on_task = on_task                 # async/sync (name, args) -> str（同步阻塞旧路径）
+        self.on_task_async = on_task_async     # (call_id, task) -> None|awaitable（异步任务，add-chat-act-stream）
+        self.on_cancel_task = on_cancel_task   # AEC 打断时取消进行中任务（无参回调）
         self.on_user_text = on_user_text
         self.on_assistant_text = on_assistant_text
         self.log = log or print
@@ -429,9 +456,82 @@ class RealtimeChatHost:
         self._user_open = False
         self._barge_pending = False             # 打断待发 response.cancel（pump 循环消费）
         self._drop_audio = False                # 打断后丢弃这轮残留的 audio_delta
+        # 异步任务 / 播报队列（add-chat-act-stream）
+        self._task_lock = threading.Lock()
+        self._task_events = []                  # 待播报的 [任务进展]/[任务完成] 事件
+        self._task_gen = 0                      # 任务代号：打断取消后旧任务事件作废
+        self._active_task = None                # {call_id, gen, text, cancelled}
+        self._ack_pending = False               # 已回 function_call_output，待模型空闲时发 response.create
+        self._announcing = False                # 正在让模型口播（等 response.done）
+        self._announce_deadline = 0.0
         self.stats = {"turns": 0, "user_texts": 0, "reply_texts": 0,
                       "audio_bytes": 0, "task_calls": 0, "errors": 0,
-                      "dropped_frames": 0, "barge_ins": 0, "aec_frames": 0}
+                      "dropped_frames": 0, "barge_ins": 0, "aec_frames": 0,
+                      "task_done": 0, "task_cancelled": 0}
+
+    # ---- 异步任务事件（voice_bridge / 回调线程可调）----
+    def post_task_event(self, ev):
+        """投递任务事件（线程安全）。task_progress：{type, text}；task_done：{type, ok, text}。
+        无进行中任务或任务代号不匹配（已被打断取消）→ 丢弃。"""
+        if not isinstance(ev, dict):
+            return
+        e = dict(ev)
+        e.setdefault("ts", time.time())
+        t = e.get("type")
+        with self._task_lock:
+            at = self._active_task
+            if t in ("task_progress", "task_done"):
+                if at is None or at.get("cancelled"):
+                    return
+                gen = e.get("gen")
+                if gen is not None and gen != at.get("gen"):
+                    return
+                e["gen"] = at.get("gen")
+                if t == "task_done":
+                    self._active_task = None
+                    self.stats["task_done"] += 1
+            self._task_events.append(e)
+
+    def _pop_task_event(self):
+        with self._task_lock:
+            if not self._task_events:
+                return None
+            return self._task_events.pop(0)
+
+    def _announce_ok(self, now=None):
+        """模型空闲（没在回答、喇叭没在播、没有正在等回应的播报）才允许下一条播报。"""
+        now = time.monotonic() if now is None else now
+        if self._announcing:
+            if now < self._announce_deadline:
+                return False
+            self._announcing = False
+        return (not self.gate.responding) and (not self.speaker.busy())
+
+    def _cancel_active_task(self):
+        """打断时取消进行中的任务：作废事件队列 + 调 on_cancel_task（每次任务只调一次）。"""
+        with self._task_lock:
+            at = self._active_task
+            if at is None or at.get("cancelled"):
+                return
+            at["cancelled"] = True
+            self._active_task = None
+            self._task_events = [e for e in self._task_events
+                                 if e.get("gen") != at.get("gen")]
+        self._task_gen += 1
+        self.stats["task_cancelled"] += 1
+        cb = self.on_cancel_task
+        if cb is not None:
+            try:
+                r = cb()
+                if asyncio.iscoroutine(r):
+                    try:
+                        asyncio.get_running_loop().create_task(r)
+                    except RuntimeError:
+                        r.close()
+            except Exception as e:
+                self.stats["errors"] += 1
+                self.log(f"[打断] 取消任务回调异常：{type(e).__name__}: {e}", flush=True)
+        self.log(f"\n[打断] 取消进行中的任务「{str(at.get('text') or '')[:60]}」", flush=True)
 
     # ---- 音频输入（麦克风回调线程调用）----
     def feed_mic(self, pcm16, now=None):
@@ -467,12 +567,16 @@ class RealtimeChatHost:
             return False
 
     def _do_barge_in(self, verdict=None):
-        """打断：停播（丢未播块）+ 退出回答状态马上放行麦克风 + 让 pump 循环发 response.cancel。"""
+        """打断：停播（丢未播块）+ 退出回答状态马上放行麦克风 + 让 pump 循环发 response.cancel；
+        若有进行中的异步任务一并取消（on_cancel_task），后续不再播报该任务事件。"""
         self.stats["barge_ins"] += 1
         was_responding = bool(self.gate.responding)
         self.gate.on_interrupted()
         self.speaker.stop()
         self._drop_audio = True
+        self._ack_pending = False
+        self._announcing = False
+        self._cancel_active_task()
         if was_responding:
             self._barge_pending = True
         v = verdict or {}
@@ -497,6 +601,19 @@ class RealtimeChatHost:
                         self.stats["errors"] += 1
                         self.log(f"[打断] 取消回答失败：{type(e).__name__}: {e}", flush=True)
             try:
+                # 异步任务：先发「收到」的唤醒回答（模型空闲才发），再播报队列里的任务事件
+                if self._ack_pending and self._announce_ok():
+                    self._ack_pending = False
+                    await self._send_response_create()
+                if self._announce_ok():
+                    ev = self._pop_task_event()
+                    if ev is not None:
+                        await self._emit_task_event(ev)
+            except Exception as e:
+                self.stats["errors"] += 1
+                self._announcing = False
+                self.log(f"[做事] 播报失败：{type(e).__name__}: {e}", flush=True)
+            try:
                 pcm = self._mic_q.get_nowait()
             except queue.Empty:
                 await asyncio.sleep(0.01)
@@ -507,6 +624,37 @@ class RealtimeChatHost:
                 self.stats["errors"] += 1
                 self.log(f"[对话] 发送音频失败：{type(e).__name__}: {e}", flush=True)
                 await asyncio.sleep(0.05)
+
+    async def _send_response_create(self):
+        """让模型就当前上下文说一轮（ack 回执后 / 播报动作后），并标记「等 response.done」。"""
+        self._announcing = True
+        self._announce_deadline = time.monotonic() + ANNOUNCE_TIMEOUT_SEC
+        fn = getattr(self.chat, "request_response", None)
+        if fn is not None:
+            await fn()
+        else:
+            se = getattr(self.chat, "send_event", None)
+            if se is not None:
+                await se({"type": "response.create"})
+
+    async def _emit_task_event(self, ev):
+        """把任务事件变成一条 role=user 旁白（[任务进展]/[任务完成]/[任务失败]）让模型口语播报。"""
+        t = ev.get("type")
+        if t == "task_progress":
+            txt = "[任务进展] " + str(ev.get("text") or "")
+        elif t == "task_done":
+            ok = bool(ev.get("ok", True))
+            txt = ("[任务完成] " if ok else "[任务失败] ") + str(ev.get("text") or "")
+        else:
+            return
+        self.log(f"[播报] {txt[:100]}", flush=True)
+        self._announcing = True
+        self._announce_deadline = time.monotonic() + ANNOUNCE_TIMEOUT_SEC
+        fn = getattr(self.chat, "send_user_text", None)
+        if fn is not None:
+            await fn(txt, trigger_response=True)
+        else:
+            await self._send_response_create()
 
     async def _recv_loop(self):
         while not self._stop:
@@ -578,6 +726,7 @@ class RealtimeChatHost:
         elif t == "response_done":
             self.gate.on_response_done()
             self._drop_audio = False
+            self._announcing = False
             if self._reply_open:
                 self.log("", flush=True)
                 self._reply_open = False
@@ -608,6 +757,10 @@ class RealtimeChatHost:
             args = {}
         self.stats["task_calls"] += 1
         self.log(f"\n[电脑·工具] {name} → {str(args_s)[:160]}", flush=True)
+        if self.on_task_async is not None:
+            # 对话与动手一条流（add-chat-act-stream）：立刻回执、不阻塞收包；任务在后台跑
+            await self._start_async_task(call_id, name, args, str(args_s)[:160])
+            return
         if self.on_task is None:
             out = json.dumps({"ok": False, "error": "任务工具未接入（纯聊天模式）"}, ensure_ascii=False)
         else:
@@ -623,6 +776,58 @@ class RealtimeChatHost:
         except Exception as e:
             self.stats["errors"] += 1
             self.log(f"[对话] 回传工具结果失败：{type(e).__name__}: {e}", flush=True)
+
+    async def _start_async_task(self, call_id, name, args, raw_args):
+        """异步任务入口：立刻回 function_call_output（status=started），后台跑 on_task_async。"""
+        task = str((args or {}).get("task") or raw_args or "").strip()
+        self._task_gen += 1
+        gen = self._task_gen
+        with self._task_lock:
+            self._active_task = {"call_id": call_id, "gen": gen, "text": task, "cancelled": False}
+        self.log(f"\n[做事] 任务：{task[:140]}", flush=True)
+        ack = json.dumps({"status": "started", "message": "收到，我开始做了"}, ensure_ascii=False)
+        try:
+            await self.chat.send_function_result(call_id, ack, trigger_response=False)
+            self._ack_pending = True
+        except Exception as e:
+            self.stats["errors"] += 1
+            self.log(f"[做事] 回执发送失败：{type(e).__name__}: {e}", flush=True)
+        asyncio.create_task(self._run_task_async(call_id, name, args, task, gen))
+
+    async def _run_task_async(self, call_id, name, args, task, gen):
+        """后台跑异步任务：on_task_async 可能是异步函数或阻塞函数（丢线程执行），结果回来入队播报。"""
+        try:
+            res = await asyncio.to_thread(self.on_task_async, call_id, task)
+            if asyncio.iscoroutine(res):
+                res = await res
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        with self._task_lock:
+            at = self._active_task
+            current = bool(at is not None and at.get("gen") == gen and not at.get("cancelled"))
+        if not current:
+            return   # 已被打断取消：不再播报
+        if res is None:
+            return   # 回调自行负责 post_task_event（进度/完成）
+        if isinstance(res, str):
+            try:
+                data = json.loads(res)
+            except Exception:
+                data = {"ok": True, "result": res}
+        elif isinstance(res, dict):
+            data = res
+        else:
+            data = {"ok": True, "result": str(res)}
+        if not isinstance(data, dict):
+            data = {"ok": True, "result": str(data)}
+        ok = bool(data.get("ok", True))
+        text = str(data.get("result") or data.get("message") or data.get("error")
+                   or ("任务完成了" if ok else "任务没成功"))
+        self.log(f"[做事·完] {'成功' if ok else '失败'}：{text[:120]}", flush=True)
+        self.post_task_event({"type": "task_done", "ok": ok, "text": text[:300],
+                              "call_id": call_id, "gen": gen})
 
     async def run(self):
         """连接 → 起收事件/推音频两路循环 → 直到 stop/连接结束；结束后收拾播放器与连接。"""

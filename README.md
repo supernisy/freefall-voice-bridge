@@ -93,7 +93,7 @@ setx TOKEN_PLAN_API_KEY "sk-sp-..."                  # 或写进注册表 HKCU\E
 `--fast-cmd on|off`（短指令快路径，默认 on：开/关应用、音量/静音、锁屏、显示桌面、截图 5 类短命令本地 HassIL 模板命中即执行，不调 planner、不起 freefall 子进程；其余/失败/复杂句照旧交 planner）、
 `--vp` / `--no-vp`（声纹门开关：默认读 `bridge.toml voiceprint`，仓库自带配置为 **off** 调试期关闭；`--vp` 显式开、`--no-vp` 显式关；未注册自动放行）、`--vp-thr X`（临时覆盖声纹阈值=无灰区）、
 `--mem-distill on|off`（记忆写入蒸馏，默认 on）/ `--distill-batch N`（满几条蒸馏一次，默认 8）/ `--distill-queue path`（蒸馏队列 JSONL，默认 `~/.freefall-bridge/distill_queue.jsonl`）。
-`--chat off|realtime`（实时语音对话模式，默认 off；realtime=qwen-audio-3.0-realtime-plus 端到端语音会话：直接开口连续聊不用喊唤醒词、语音进语音出、原生多轮上下文）；`--chat-model` / `--chat-voice`（对话模型/音色，默认 qwen-audio-3.0-realtime-plus / longanqian）；`--chat-mute`（不播放，集成测试）；`--chat-no-tools`（纯聊天不接 desktop_task）；`--chat-aec on|off`（本地 AEC 全双工打断，默认 on；`--wav`/`--chat-mute` 自动关）；`--wav x.wav` 在此模式下当麦克风回放。
+`--chat off|realtime`（实时语音对话模式，默认 off；realtime=qwen-audio-3.0-realtime-plus 端到端语音会话：直接开口连续聊不用喊唤醒词、语音进语音出、原生多轮上下文）；`--chat-model` / `--chat-voice`（对话模型/音色，默认 qwen-audio-3.0-realtime-plus / longanqian）；`--chat-mute`（不播放，集成测试）；`--chat-no-tools`（纯聊天不接 desktop_task）；`--chat-aec on|off`（本地 AEC 全双工打断，默认 on；`--wav`/`--chat-mute` 自动关）；`--chat-tasks async|sync`（任务模式，默认 async：`desktop_task` 立刻回执+后台执行+进展/完成口播，插话取消任务；sync=旧阻塞）；`--wav x.wav` 在此模式下当麦克风回放。
 
 ### 全链路演示：口眼嘴记忆一条龙（v0.27.0，`demo_fullchain.py` + `全链路演示.bat`）
 
@@ -360,6 +360,7 @@ python voice_bridge.py --chat realtime --wav voice_sample.wav --chat-mute --no-l
   - 离线验证：`test_echo_cancel.py` **29/29**（延迟估计 ±32 样本、ERLE 26.2dB、4s 纯回声 0 误触发、2.0s 双讲 2.06s 命中）；`test_realtime_chat.py` **124/124**（新增 AEC 打断全链路：纯回声不上云不误触 → 双讲命中 → stop 1 次 + interrupted + 下一帧放行 + `response.cancel` 1 次 + 残留 audio_delta 不进 speaker + 新回答正常）
   - 开关：`--chat-aec off`（或 `bridge.toml chat_aec = "off"`）退回半双工静音门；`--wav` 离线回放与 `--chat-mute` 自动关闭 AEC（回放没有真实声学回声，不能拿来回放触发打断）
   - 注意：AEC 需要几百毫秒~1 秒收敛，电脑刚开口的头 ~0.5s 内不判打断；本机实测外放→麦克风回声很弱（SNR 低）时 AEC 不收敛会自动退化半双工（安全，不误打断），换声学设备正常可用 `aec_bench.py` 复测
+- **对话与动手一条流（v0.32.0，`--chat-tasks async` 默认）**：`desktop_task` 不再让对话干等——模型调用后立刻回 `function_call_output`（`status=started`）并后台跑任务链，模型先说一句「收到，我开始做了」；任务进展/完成经 `post_task_event` 入队，模型空闲（没在回答、喇叭没在播）时以 `[任务进展]` / `[任务完成]` / `[任务失败]` 旁白注入对话（`conversation.item.create` + `response.create`）让模型口语播报，模型忙时排队不打断；任务进行中主人 AEC 插话打断 → `on_cancel_task` 取消任务（`stop_task` 同路径：杀子进程/清邮箱/取消任务句柄）、清掉未播事件、迟到结果不再播报；`[对话小结]` 增 `任务完成 N/取消 M`。`--chat-tasks sync` 退回旧阻塞模式。在线回放实测（`runs/chat_task.wav`，dry-run）：`[做事] 任务：帮我打开画图` → 立刻「收到，我开始做了。」→ 任务 13.7s → `[做事·完]` → `[播报]` → 模型口播「画图已经打开啦。」；`test_realtime_chat.py` **165/165**
 - 限制：半双工兜底（AEC 不收敛/关闭时电脑说话不收音，不能边说边插话）；模型上下文 300s/50 轮后自动忘更早的；需联网；`--chat` 默认 off，不影响原有唤醒门/ASR/planner 主循环
 - 配置：`bridge.toml` 注释示例 `chat = "off"` / `chat_model` / `chat_voice`；代码默认 `qwen-audio-3.0-realtime-plus` / `longanqian`（3.0 另有 longanlingxin / longanlingxi / longanxiaoxin / longanlufeng 音色）
 
@@ -688,7 +689,8 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] skydive 升级适配器（v0.12.0，add-skydive-executor-adapter）：`SkydiveExecutor` 命令模板可配、JSONL 事件/动作摘要、缺失安全降级 127
 - [x] 发动机档位（v0.30.0，add-engine-profiles）：`--engine freefall|freefall-max|skydive` / `--list-engines` 自检 / `bridge.toml [engines.名字]` 自定义；CLI > 档位 > toml > 默认；`test_engine_profiles.py` 29/29
 - [x] 流式看屏执行器 pulse（v0.31.0，add-pulse-sense）：`--executor pulse` 后台抓帧 + 变化门控（64×40 灰度格计数，默认阈值 1 格）+ `pulse_prompt` JSON 动作循环 + `PulseActuator` ctypes 键鼠/剪贴板/DPI 感知；`--pulse-fps` / `--pulse-change-thr` / `--pulse-max-turns`；`test_pulse_sense.py` 103/103
-- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 `add-chat-act-stream` 对话与动手一条流 · P0-3 `add-midtask-redirect` 执行中真改口；P1 `add-owner-profile-slot` 画像槽 · `add-face-identity` 人脸身份 · `add-memory-auto-sync` 自动同步；P2 `add-desktop-shell` 桌面壳 · `add-confirm-gate` 确认闸 · `add-bench-suite` 基准评测
+- [x] 对话与动手一条流（v0.32.0，add-chat-act-stream）：实时对话 `desktop_task` 异步回执「收到，我开始做了」+ 后台执行 + `[任务进展]/[任务完成]/[任务失败]` 旁白口语播报（忙时排队）+ AEC 插话取消任务不再播报；`--chat-tasks async|sync`（默认 async）；`test_realtime_chat.py` 165/165
+- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 `add-midtask-redirect` 执行中真改口；P1 `add-owner-profile-slot` 画像槽 · `add-face-identity` 人脸身份 · `add-memory-auto-sync` 自动同步；P2 `add-desktop-shell` 桌面壳 · `add-confirm-gate` 确认闸 · `add-bench-suite` 基准评测
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 - [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
 - [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`

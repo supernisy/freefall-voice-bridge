@@ -907,6 +907,13 @@ class Bridge:
         mb_n = self.mailbox.clear()
         if mb_n:
             print(f"  [邮箱] 已清空 {mb_n} 条排队指令（停止即全停）", flush=True)
+        chat_cancelled = False
+        handle = getattr(self, "_chat_task_handle", None)
+        if handle is not None and not handle.done():
+            self._chat_task_cancelled = True
+            self._chat_task_handle = None
+            handle.cancel()
+            chat_cancelled = True
         if self.proc and self.proc.poll() is None:
             self.proc.kill()
             print(f"  [刹车] {reason} → 已终止当前任务", flush=True)
@@ -915,6 +922,9 @@ class Bridge:
         if prep is not None and not prep.is_set():
             prep.set()
             print(f"  [刹车] {reason} → 已取消待执行任务", flush=True)
+            return True
+        if chat_cancelled:
+            print(f"  [刹车] {reason} → 已取消实时对话任务", flush=True)
             return True
         print(f"  [提示] {reason}（当前没有任务在执行）", flush=True)
         return False
@@ -1416,6 +1426,8 @@ class Bridge:
             self._prep_cancel = None  # 进 hand 后改由 proc.kill 制动，不再走待执行取消
             self.t0 = time.time()
             self.last_actions = []
+            rc = 1
+            cancelled = False
             try:
                 with trace.stage("hand") as hsp:
                     if self.args.fake_busy:
@@ -1426,6 +1438,10 @@ class Bridge:
                     else:
                         rc = await asyncio.to_thread(self.execute, task_text)
                         hsp.note = f"退出码 {rc}"
+            except asyncio.CancelledError:
+                # 实时对话里被主人插话打断（add-chat-act-stream）：任务作废，不播报、不落档
+                cancelled = True
+                print("  [执行失败] 已取消（主人插话）", flush=True)
             except Exception as e:
                 print(f"  [执行失败] {e}", flush=True)
                 rc = 1
@@ -1437,8 +1453,10 @@ class Bridge:
                 while not self.q.empty():
                     self.q.get_nowait()
                 acts = list(getattr(self, "last_actions", None) or [])
-                ok_task = rc == 0
-                trace.set_outcome("任务成功" if ok_task else "任务失败")
+                ok_task = (rc == 0) and not cancelled
+                trace.set_outcome("已取消" if cancelled else ("任务成功" if ok_task else "任务失败"))
+                if cancelled:
+                    return
                 # 播报段：任务结果说给用户听（console 打印 / off 静默）
                 msg = (f"任务完成（耗时 {elapsed:.1f}s{'，动作 ' + str(len(acts)) + ' 条' if acts else ''}）"
                        if ok_task else f"任务失败（退出码 {rc}，耗时 {elapsed:.1f}s）")
@@ -1701,19 +1719,15 @@ class Bridge:
             await self._flush_distill("会话结束")
 
     # ---------- 原生实时语音对话（add-realtime-chat）：qwen-audio-3.0-realtime-plus 端到端 ----------
-    async def _chat_on_task(self, name, args):
-        """实时对话里的 desktop_task 工具：把任务交给现有电脑座舱任务链（记忆/规划/执行/落档），返回结果摘要。"""
-        if name != "desktop_task":
-            return json.dumps({"ok": False, "error": f"未知工具 {name}"}, ensure_ascii=False)
-        task = str((args or {}).get("task") or "").strip()
-        if not task:
-            return json.dumps({"ok": False, "error": "task 为空"}, ensure_ascii=False)
-        print(f"  [对话→任务] 「{task}」", flush=True)
+    async def _chat_run_task(self, task):
+        """实时对话任务内核：交现有电脑座舱任务链（记忆/规划/执行/落档），返回 {ok, result|error}。"""
         self._chat_last_reply = ""
         trace = self._h().begin(task, "对话")
         err = ""
         try:
             await self._invoke_run_task(task, "对话", trace)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             err = f"{type(e).__name__}: {e}"
         finally:
@@ -1722,12 +1736,55 @@ class Bridge:
             except Exception:
                 pass
         if err:
-            return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+            return {"ok": False, "error": err}
         reply = (getattr(self, "_chat_last_reply", "") or "").strip()
         outcome = str(getattr(trace, "outcome", "") or "").strip()
         ok = bool(reply) and not outcome.startswith("执行失败")
-        return json.dumps({"ok": ok, "result": (reply or outcome or "任务已经处理完了")[:240]},
-                          ensure_ascii=False)
+        return {"ok": ok, "result": (reply or outcome or "任务已经处理完了")[:240]}
+
+    async def _chat_on_task(self, name, args):
+        """实时对话里的 desktop_task 工具（同步旧模式）：阻塞等任务链跑完，返回结果摘要 JSON。"""
+        if name != "desktop_task":
+            return json.dumps({"ok": False, "error": f"未知工具 {name}"}, ensure_ascii=False)
+        task = str((args or {}).get("task") or "").strip()
+        if not task:
+            return json.dumps({"ok": False, "error": "task 为空"}, ensure_ascii=False)
+        print(f"  [对话→任务] 「{task}」", flush=True)
+        data = await self._chat_run_task(task)
+        return json.dumps(data, ensure_ascii=False)
+
+    async def _chat_on_task_async(self, call_id, task):
+        """实时对话异步任务（add-chat-act-stream）：host 已立刻回执；后台跑任务链，完成后返回
+        {ok, result} 给 host → post_task_event(task_done) → 模型口语播报；被主人插话打断则返回 None。"""
+        self._chat_task_cancelled = False
+        self._chat_task_handle = asyncio.current_task()
+        try:
+            data = await self._chat_run_task(task)
+        except asyncio.CancelledError:
+            self._chat_task_cancelled = True
+            return None
+        finally:
+            self._chat_task_handle = None
+        if getattr(self, "_chat_task_cancelled", False):
+            print("  [做事·取消] 任务已作废，不播报", flush=True)
+            return None
+        return data
+
+    def _chat_cancel_task(self):
+        """实时对话里主人插话（AEC 打断）：刹停正在执行的电脑任务（与 stop_task 同路径，任意线程可调）。"""
+        self._chat_task_cancelled = True
+        loop = getattr(self, "loop", None)
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(lambda: asyncio.ensure_future(self.stop_task("主人插话")))
+                return
+            except Exception:
+                pass
+        try:
+            if self.proc and self.proc.poll() is None:
+                self.proc.kill()
+        except Exception:
+            pass
 
     async def _feed_chat_wav(self, host, path):
         """离线回放：把 wav(16k/16bit/mono 或立体声取首声道) 原速当麦克风喂进实时对话；
@@ -1758,15 +1815,18 @@ class Bridge:
         # 所以推完 wav 后继续按 20ms 推静音，一边等模型说完（统计连续 8s 不变即停）；
         # 半双工门关着时（模型回答/播报中）feed_mic 返回 False，静音自然不推。
         silence = b"\x00" * step
-        last = (host.stats["audio_bytes"], host.stats["turns"], host.stats["task_calls"])
+        last = (host.stats["audio_bytes"], host.stats["turns"], host.stats["task_calls"],
+                host.stats.get("task_done", 0), host.stats.get("task_cancelled", 0))
         t_last = time.time()
         while not host._stop:
             await asyncio.sleep(0.02)
             host.feed_mic(silence)
-            cur = (host.stats["audio_bytes"], host.stats["turns"], host.stats["task_calls"])
+            cur = (host.stats["audio_bytes"], host.stats["turns"], host.stats["task_calls"],
+                   host.stats.get("task_done", 0), host.stats.get("task_cancelled", 0))
             if cur != last:
                 last, t_last = cur, time.time()
-            elif time.time() - t_last >= 8.0:
+            elif time.time() - t_last >= 8.0 and host._active_task is None \
+                    and not host.gate.responding and not host.speaker.busy():
                 break
         host.stop()
 
@@ -1788,6 +1848,13 @@ class Bridge:
                   "电脑自己的声音不会被当成主人（--chat realtime）", flush=True)
         print("[对话·多轮] 直接开口即可连续聊，不用喊唤醒词；操作电脑交给 desktop_task → 本机任务链；"
               "Ctrl+C 退出", flush=True)
+        async_tasks = str(getattr(self.args, "chat_tasks", "async") or "async").lower() != "sync"
+        if async_tasks:
+            print("[对话·动手] 任务异步：desktop_task 立刻回执「收到，我开始做了」+ 后台执行，进展/完成由模型口语播报；"
+                  "任务中主人插话（AEC 打断）→ 取消任务、不再播报（--chat-tasks sync 退回阻塞旧模式）", flush=True)
+        else:
+            print("[对话·动手] 任务同步（旧模式）：desktop_task 等任务链跑完再回话（--chat-tasks async 改异步播报）",
+                  flush=True)
         if not hasattr(self, "_chat_orig_announce"):
             self._chat_orig_announce = self._announce
 
@@ -1802,7 +1869,14 @@ class Bridge:
                                     tools=[rtc_mod.DESKTOP_TOOL] if not getattr(self.args, "chat_no_tools", False) else None)
         aec = aec_mod.BargeInAec() if aec_on else None
         speaker = rtc_mod.PcmSpeaker(write=(lambda arr, rate: None) if mute else None)
-        host = rtc_mod.RealtimeChatHost(chat, speaker=speaker, on_task=self._chat_on_task, aec=aec)
+        self._chat_task_handle = None
+        self._chat_task_cancelled = False
+        if async_tasks:
+            host = rtc_mod.RealtimeChatHost(chat, speaker=speaker, on_task=self._chat_on_task,
+                                            on_task_async=self._chat_on_task_async,
+                                            on_cancel_task=self._chat_cancel_task, aec=aec)
+        else:
+            host = rtc_mod.RealtimeChatHost(chat, speaker=speaker, on_task=self._chat_on_task, aec=aec)
         self._chat_host = host
         loop = asyncio.get_running_loop()
 
@@ -1851,8 +1925,11 @@ class Bridge:
             st = host.stats
             print(f"\n[对话小结] 轮次 {st['turns']} · 主人话 {st['user_texts']} 句 · 回复 {st['reply_texts']} 句 · "
                   f"语音 {round(st['audio_bytes'] / (rtc_mod.RATE_OUT * 2), 2)}s · 工具调用 {st['task_calls']} 次"
+                  f" · 任务完成 {st.get('task_done', 0)}/取消 {st.get('task_cancelled', 0)}"
                   f" · 打断 {st.get('barge_ins', 0)} 次(AEC 监听 {st.get('aec_frames', 0)} 帧)"
                   f" · 挡掉麦克风帧 {st['dropped_frames']} · 错误 {st['errors']}", flush=True)
+            self._chat_task_handle = None
+            self._chat_task_cancelled = False
 
     def _vp_unit(self):
         """声纹分数单位：v3 AS-Norm 档为 z，余弦档为 sim（只影响日志/trace 标注）。"""
@@ -2409,6 +2486,12 @@ def apply_settings(args, cfg):
         aecv = cfg.get("chat_aec", "on")
     aecv = str(aecv or "on").strip().lower()
     args.chat_aec = aecv if aecv in ("on", "off") else "on"
+    # 实时对话任务模式（add-chat-act-stream）：async|sync；async=立刻回执+后台执行+进展/完成口播
+    ctv = getattr(args, "chat_tasks", None)
+    if ctv is None:
+        ctv = cfg.get("chat_tasks", "async")
+    ctv = str(ctv or "async").strip().lower()
+    args.chat_tasks = ctv if ctv in ("async", "sync") else "async"
     # 输入层 ASR 通道（split-input-layer）：dashscope 云端实时（默认）| local 本地 SenseVoice 离线
     av = getattr(args, "asr", None)
     if av is None:
@@ -2604,6 +2687,7 @@ def apply_settings(args, cfg):
             "chat_model": getattr(args, "chat_model", rtc_mod.DEFAULT_MODEL),
             "chat_voice": getattr(args, "chat_voice", rtc_mod.DEFAULT_VOICE),
             "chat_aec": getattr(args, "chat_aec", "on"),
+            "chat_tasks": getattr(args, "chat_tasks", "async"),
             "mem_distill": args.mem_distill, "distill_batch": args.distill_batch,
             "distill_queue": args.distill_queue}
 
@@ -2626,6 +2710,10 @@ def main():
                     help="实时对话本地 AEC 全双工打断(默认 bridge.toml chat_aec 或 on)：电脑说话(喇叭出声)时也能"
                          "开口插话——NLMS 回声消除 + 双讲判定命中即停播/取消这轮回答/转听主人；"
                          "off=退回原半双工静音门；--wav 离线回放与 --chat-mute 自动关闭")
+    ap.add_argument("--chat-tasks", choices=("async", "sync"), default=None,
+                    help="实时对话任务模式(默认 bridge.toml chat_tasks 或 async)：async=desktop_task 立刻回执"
+                         "「收到，我开始做了」+ 后台执行，任务进展/完成由模型口语播报，主人插话打断即取消任务；"
+                         "sync=旧阻塞模式（等任务链跑完再回话）")
     ap.add_argument("--chat-mute", action="store_true",
                     help="实时对话不播放模型语音（只看转写/统计，集成测试用）")
     ap.add_argument("--chat-no-tools", action="store_true",
