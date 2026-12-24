@@ -506,7 +506,8 @@ python bench_engine.py --engine skydive --only open_notepad --dry-run    # 空�
 - **失败不中断整轮**：超时/执行器异常/断言未过都记 `ok=False + reason`，其余任务照跑；超时会杀掉挂着的执行器子进程
 - **留档**：每轮写 `runs/bench_<时间>.json`（引擎/档位/dry_run/逐项结果/按引擎聚合 summary），不覆盖旧文件；终端打印 markdown 对照表 + 每档成功率/平均总耗时/平均首动作
 - **实测**：`--engine freefall --only open_notepad` → 成功，总耗时 19.92s、首动作 3.86s、3 轮（结果见 `runs/bench_20261224-123958.json`）
-- 测试：`test_bench_suite.py` **111/111**（全部假执行器/假 check/临时目录，不碰真桌面、不联网）
+- **真机 e2e**（`--engine freefall` 全量 7 项）：**6/7 通过**（86%），平均总耗时 12.24s、首动作 3.45s（`runs/bench_20261224-221905.json`）；唯一失败 `screenshot_desktop` 是模型把 ~450 字符 PowerShell 命令塞进 Win+R，超过运行框 259 字符上限被截断，且未验证仍宣称已保存
+- 测试：`test_bench_suite.py` **112/112**（全部假执行器/假 check/临时目录，不碰真桌面、不联网）
 
 ### 眼睛：摄像头看人 / 看页面（v0.18.0，`eyes.py` + `--eyes on`）
 

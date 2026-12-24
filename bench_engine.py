@@ -174,7 +174,10 @@ def list_process_names():
 
 
 def list_visible_window_titles():
-    """可见、非最小化、带标题的普通顶层窗口（「显示桌面」断言；shell 窗口/任务栏排除）。
+    """可见、非最小化、带标题的普通 Win32 顶层窗口（「显示桌面」断言；shell 窗口/任务栏排除）。
+    UWP 框架窗口（ApplicationFrameWindow / Windows.UI.Core.CoreWindow）一并排除：Win+D
+    显示桌面后它们的 IsIconic 仍为 False（Win+D 用 peek/隐藏机制），无法据此判断，且
+    设置 / Nahimic 这类常驻 UWP 窗口会误伤「全部最小化」断言。
     win32gui 不可用返回 None（调用方应判 False，不把「测不了」当成功）。"""
     try:
         import win32gui
@@ -182,7 +185,7 @@ def list_visible_window_titles():
         return None
     skip_titles = {"Program Manager", "Shell_TrayWnd", "Windows.UI.Core.CoreWindow", "Start", "search"}
     skip_classes = {"Shell_TrayWnd", "Progman", "WorkerW", "Windows.UI.Core.CoreWindow",
-                    "ForegroundStaging", "MultitaskingViewFrame"}
+                    "ApplicationFrameWindow", "ForegroundStaging", "MultitaskingViewFrame"}
     out = []
 
     def _cb(h, _):

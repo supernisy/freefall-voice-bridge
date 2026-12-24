@@ -142,6 +142,38 @@ try:
     be.list_visible_window_titles = lambda: None
     chk(be.check_show_desktop() is False, "check_show_desktop：探测不可用 → False（不误判成功）")
 
+    # 真实枚举函数过滤规则：UWP 框架/核心窗口与 shell 窗口跳过（Win+D 后它们 IsIconic 不可靠）
+    class _FakeWin32Gui:
+        _T = {1: "设置", 2: "记事本", 3: "Nahimic", 4: "Shell", 5: ""}
+        _C = {1: "ApplicationFrameWindow", 2: "Notepad", 3: "Windows.UI.Core.CoreWindow",
+              4: "Shell_TrayWnd", 5: "Empty"}
+        @staticmethod
+        def IsWindowVisible(h):
+            return True
+        @staticmethod
+        def IsIconic(h):
+            return False
+        @staticmethod
+        def GetWindowText(h):
+            return _FakeWin32Gui._T[h]
+        @staticmethod
+        def GetClassName(h):
+            return _FakeWin32Gui._C[h]
+        @staticmethod
+        def EnumWindows(cb, _):
+            for h in range(1, 6):
+                cb(h, None)
+    _old_gui = sys.modules.get("win32gui")
+    sys.modules["win32gui"] = _FakeWin32Gui
+    try:
+        got_vis = _orig[3]()
+    finally:
+        if _old_gui is None:
+            sys.modules.pop("win32gui", None)
+        else:
+            sys.modules["win32gui"] = _old_gui
+    chk(got_vis == ["记事本"], "list_visible_window_titles：跳过 UWP 框架/核心窗口与 shell，只留普通窗口")
+
     # 截图：临时桌面目录 + 新增文件
     tmpshot = tempfile.mkdtemp(prefix="bench_shot_")
     try:
