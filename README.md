@@ -468,6 +468,27 @@ python voice_bridge.py --text - --shell on --dry-run   # 冒烟：启动浮层/�
 - **零改动**：`--shell off`（默认）不加载 `shell.py`、不 import tkinter/pystray；`bridge.toml` 可配 `shell = "on"` / `stop_hotkey`
 - 测试：`test_desktop_shell.py` **100/100**（全部假工厂不弹窗；真实命名锁 / 热键解析 / 降级路径 / 桥状态链 / run() 收尾）；真机冒烟 `--shell on --text -` 启动浮层与热键成功、退出无 Tcl 报错；ctypes 模拟 Ctrl+Alt+F12 实测热键回调命中
 
+### 敏感操作确认闸：动手前先问一句（v0.38.0，`confirm_gate.py`，`--confirm on`）
+
+删文件、发邮件、支付转账、关机卸载这类不可撤销动作，默认关着；开了之后命中敏感词会先暂停问一句：
+
+```bash
+python voice_bridge.py --confirm on                       # 命中「删除/清空/发送/提交/支付/转账/关机/重启/卸载…」先确认
+python voice_bridge.py --confirm on --confirm-timeout 5   # 5 秒不回答自动取消（默认 8s）
+python voice_bridge.py --confirm on --confirm-keywords 爆破,抹掉   # 追加自定义敏感词
+python voice_bridge.py --confirm on --confirm-words 收到,执行      # 自定义确认词（覆盖默认确认词表）
+python voice_bridge.py --text - --confirm on --confirm-timeout 1.0 --dry-run --no-log --wake ""  # 冒烟：输入删除句看超时取消
+```
+
+- **怎么问**：命中后暂停（不启动执行器；已在执行的动作则挂起子进程），播报「注意，任务含敏感词「删除」，要执行「…」吗？说确认继续，或说取消，8秒不回答自动取消。」；说「确认 / 好的 / 继续 / 可以…」放行；说「取消 / 算了 / 不要 / 停…」或超时自动取消，并播报「已取消，没有执行。」
+- **确认期间不乱动**：语音通道只认确认词（可带唤醒词，如「电脑，确认」），期间说的其它话会被吞掉并打印忽略，不执行也不排队
+- **查什么**：任务文本命中 34 个中文敏感词（删除/清空/格式化/发送/提交/支付/转账/关机/重启/卸载/退出登录/修改密码…）；执行器动作行里的英文危险动词（delete/shutdown/kill/send…）或中文敏感词（如 `type "删除"`）；关闭标题带「未保存/已修改/*」的窗口
+- **普通任务不打扰**：「打开记事本」「把音量调到 20%」这类不命中，不暂停、不额外播报
+- **可配**：`--confirm on|off`、`--confirm-timeout`、`--confirm-keywords`、`--confirm-words` / `--confirm-no-words`；`bridge.toml` 可配 `confirm` / `confirm_timeout` / `confirm_keywords` / `confirm_yes_words` / `confirm_no_words`
+- **心跳记录**：trace 写 `确认闸` 段与结果 `确认通过 / 确认取消 / 确认超时`；`confirm_stat` 统计 asked/yes/no/timeout
+- **零改动**：默认 `--confirm off`，不开完全同以前
+- 测试：`test_confirm_gate.py` **157/157**（纯函数 / 任务前 通过·取消·超时 / 确认期间吞话 / 动作级挂起恢复与杀进程 / Freefall·Skydive·Pulse 三执行器接入 / 假 ASR 语音整链路 / 配置与 CLI）；真机安全冒烟用 `--dry-run` 不真删文件：删除句命中 → 1s 超时 → 自动取消、执行器未启动
+
 ### 眼睛：摄像头看人 / 看页面（v0.18.0，`eyes.py` + `--eyes on`）
 
 给电脑装上「定点观察」的眼睛——只在显式说「看看我 / 看看屏幕 / 用眼睛看一下」时才按需抓一帧（不常驻、不录视频、不落盘、不污染记忆）：
@@ -755,7 +776,7 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 主人画像常驻槽（v0.34.0，add-owner-profile-slot）：`cabin_memory.py` L0 `owner_profile.md`（原子写 ≤600B）+ `profile_text` `[主人]` 段每轮必带（独立 200B，`--mem off`/guest 不注入）+ 口述「记住我叫…/以后叫我…/我习惯…/我喜欢…/我不吃…/我对…过敏」写画像不执行不落 L3 + CLI `profile show|edit|set`；`test_owner_profile.py` 53/53
 - [x] 对话与动手一条流（v0.32.0，add-chat-act-stream）：实时对话 `desktop_task` 异步回执「收到，我开始做了」+ 后台执行 + `[任务进展]/[任务完成]/[任务失败]` 旁白口语播报（忙时排队）+ AEC 插话取消任务不再播报；`--chat-tasks async|sync`（默认 async）；`test_realtime_chat.py` 165/165
 - [x] 执行中真改口·续做（v0.33.0，add-midtask-redirect）：`command_mailbox.amend` 拼「原任务+改口+当前屏幕状态继续」；`Bridge.last_task_text`/`_redirect_count`，刹停旧任务后续做、trace `改口续做`、`[改口] 承接` 日志；连续改口 >3 次降级普通排队；`test_mailbox_redirect.py` 29/29
-- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · P1-2 face-identity 人脸身份 ✅ · P1-3 memory-auto-sync 自动同步 ✅；P2-1 `add-desktop-shell` 桌面壳 ✅ · P2-2 `add-confirm-gate` 确认闸 · P2-3 `add-bench-suite` 基准评测
+- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · P1-2 face-identity 人脸身份 ✅ · P1-3 memory-auto-sync 自动同步 ✅；P2-1 `add-desktop-shell` 桌面壳 ✅ · P2-2 `add-confirm-gate` 确认闸 ✅ · P2-3 `add-bench-suite` 基准评测
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 - [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
 - [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`

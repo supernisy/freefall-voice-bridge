@@ -42,6 +42,7 @@ DEFAULT_PLANNER_KEY_ENV = "TOKEN_PLAN_API_KEY"
 # 升级执行器 skydive 默认命令模板（可用 bridge.toml skydive_cmd 覆盖）
 DEFAULT_SKYDIVE_CMD = ["skydive", "run", "--text", "{text}"]
 SKYDIVE_MISSING_RC = 127
+CONFIRM_CANCEL_RC = 130   # 确认闸拒绝/超时取消（add-confirm-gate）
 
 
 def parse_action(line, limit=ACTION_MAX_CHARS):
@@ -152,10 +153,17 @@ class FreefallExecutor(Executor):
         bridge.proc = p
         actions = []
         t0 = time.time()
+        blocked = False
         for line in p.stdout:
             clean = _ANSI_RE.sub("", line.rstrip())
             act = parse_action(clean)
             if act:
+                # 确认闸（add-confirm-gate）：动作级敏感（动作串含删除/发送/关机…或关未保存窗口）
+                # → 挂起子进程等主人确认；拒绝/超时 gate 已杀进程，这里收尾为取消码
+                gate = getattr(bridge, "confirm_action", None)
+                if callable(gate) and not gate(text, act, proc=p):
+                    blocked = True
+                    break
                 actions.append(act)
             # gate 行只在被拒时展示（allow 太刷屏），其余关键行实时滚动
             if "gate:" in clean and not any(k in clean for k in ("deny", "refus", "blocked")):
@@ -163,6 +171,14 @@ class FreefallExecutor(Executor):
             if any(k in clean for k in ("task:", "cmd ", "result:", "turn ", "error", "Error", "ROI")):
                 print("  " + clean[:175], flush=True)
         rc = p.wait(timeout=180)
+        if blocked:
+            try:
+                if p.poll() is None:
+                    p.kill()
+            except Exception:
+                pass
+            rc = CONFIRM_CANCEL_RC
+            print("  [确认闸] 执行器动作被取消（未确认）→ 终止子进程", flush=True)
         bridge.last_actions = actions[-ACTION_TAG_KEEP:]
         bridge.proc = None
         print(f"  [执行完] 退出码 {rc} | 耗时 {time.time()-t0:.1f}s", flush=True)
@@ -302,11 +318,16 @@ class SkydiveExecutor(Executor):
         p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, encoding="utf-8", errors="replace", bufsize=1)
         bridge.proc = p
+        blocked = False
         try:
             for line in p.stdout:
                 kind, body = parse_skydive_line(line)
                 if kind == "action":
                     if body:
+                        gate = getattr(bridge, "confirm_action", None)
+                        if callable(gate) and not gate(text, body, proc=p):
+                            blocked = True
+                            break
                         actions.append(body)
                         print("  [skydive·动作] " + body[:120], flush=True)
                 elif kind == "result":
@@ -317,6 +338,11 @@ class SkydiveExecutor(Executor):
                 elif body:
                     print("  [skydive] " + body[:175], flush=True)
             rc = p.wait(timeout=180)
+            if blocked:
+                if p.poll() is None:
+                    p.kill()
+                rc = CONFIRM_CANCEL_RC
+                print("  [确认闸] skydive 动作被取消（未确认）→ 终止子进程", flush=True)
         except Exception as e:
             try:
                 if p.poll() is None:
@@ -351,6 +377,31 @@ class _CancelToken:
     @property
     def canceled(self):
         return self._c
+
+
+class _ConfirmActor:
+    """确认闸动作前置检查（add-confirm-gate）：pulse 动作执行前问 Bridge.confirm_action；
+    拒绝/超时 → 标记 blocked 并抛错（PulseLoop 记动作失败停步，PulseExecutor 收口为失败）。"""
+
+    def __init__(self, inner, bridge, task_text):
+        self.inner = inner
+        self.bridge = bridge
+        self.task_text = task_text
+        self.blocked = False
+        self.deny_reason = ""
+
+    def execute(self, act, scale=(1.0, 1.0)):
+        try:
+            import pulse_sense as _ps
+            tag = _ps.format_action(act)
+        except Exception:
+            tag = str(act)[:60]
+        gate = getattr(self.bridge, "confirm_action", None)
+        if callable(gate) and not gate(self.task_text, tag, proc=None):
+            self.blocked = True
+            self.deny_reason = "确认闸已取消"
+            raise RuntimeError("确认闸已取消（动作未执行）")
+        return self.inner.execute(act, scale)
 
 
 @register
@@ -392,6 +443,8 @@ class PulseExecutor(Executor):
         actor = getattr(bridge, "pulse_actor", None)
         if actor is None:
             actor = pulse_sense.PulseActuator(dry=dry)
+        if str(getattr(a, "confirm", "off") or "off").strip().lower() == "on":
+            actor = _ConfirmActor(actor, bridge, text)
         try:
             frames.start()
             loop = pulse_sense.PulseLoop(text, planner, actor, frames, max_turns=turns,
@@ -408,6 +461,10 @@ class PulseExecutor(Executor):
             except Exception:
                 pass
             bridge.proc = None
+        if getattr(actor, "blocked", False):
+            res = dict(res)
+            res["ok"] = False
+            res["reason"] = "确认闸已取消"
         actions = list(res.get("actions") or [])
         bridge.last_actions = actions[-ACTION_TAG_KEEP:]
         if res.get("say") and not res.get("ok"):

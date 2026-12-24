@@ -207,5 +207,17 @@ face_threshold = 0.32
 shell = "off"
 # 全局 Stop 热键（默认 ctrl+alt+space）：按下与喊「停」同一刹车路径；可写 ctrl+shift+s 等
 stop_hotkey = "ctrl+alt+space"
+# 敏感操作确认闸（add-confirm-gate，P2-2，v0.38.0）：删文件/清空/发送/支付/转账/关机/重启/卸载/关闭未保存 等
+#   on  = 任务文本或执行器动作命中敏感词 → 执行前暂停（不启动/挂起子进程），播报确认句等主人说「确认/取消」；
+#         确认期间只收确认词（其他话吞掉不执行）；--confirm-timeout 秒无回应自动取消
+#   off = 默认：旧流程不打扰（零改动）
+confirm = "off"
+# 确认等待秒数（默认 8.0；超时自动取消，安全侧）
+confirm_timeout = 8.0
+# 额外敏感词（追加到内置表；数组或逗号串）
+# confirm_keywords = ["爆破", "抹掉"]
+# 自定义确认词表（覆盖默认 确认/确定/继续/好的/可以/执行/同意…）与拒绝词表
+# confirm_yes_words = ["确认", "继续", "执行"]
+# confirm_no_words = ["取消", "算了", "不要", "停"]
 # 编排 trace JSONL 路径（可选；留空时开日志则写 <log-dir>/traces.jsonl，--no-log 不写）
 # trace_file = "logs/traces.jsonl"

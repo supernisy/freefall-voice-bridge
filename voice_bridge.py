@@ -86,6 +86,74 @@ def _raise_keyboard_interrupt():
     raise KeyboardInterrupt
 
 
+def _suspend_process(proc):
+    """挂起子进程（确认闸命中时暂停执行器，不杀）：Windows psutil.suspend；成功返回 True。"""
+    if proc is None:
+        return False
+    try:
+        import psutil
+        p = psutil.Process(proc.pid)
+        if hasattr(p, "suspend"):
+            p.suspend()
+            return True
+    except Exception:
+        pass
+    if os.name != "nt":
+        try:
+            import signal
+            os.kill(proc.pid, signal.SIGSTOP)
+            return True
+        except Exception:
+            return False
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        h = k32.OpenProcess(0x1F0FFF, False, int(proc.pid))
+        if not h:
+            return False
+        ntdll = ctypes.WinDLL("ntdll")
+        status = ntdll.NtSuspendProcess(ctypes.c_void_p(h))
+        k32.CloseHandle(ctypes.c_void_p(h))
+        return status == 0
+    except Exception:
+        return False
+
+
+def _resume_process(proc):
+    """恢复被 _suspend_process 挂起的子进程。"""
+    if proc is None:
+        return False
+    try:
+        import psutil
+        p = psutil.Process(proc.pid)
+        if hasattr(p, "resume"):
+            p.resume()
+            return True
+    except Exception:
+        pass
+    if os.name != "nt":
+        try:
+            import signal
+            os.kill(proc.pid, signal.SIGCONT)
+            return True
+        except Exception:
+            return False
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        h = k32.OpenProcess(0x1F0FFF, False, int(proc.pid))
+        if not h:
+            return False
+        ntdll = ctypes.WinDLL("ntdll")
+        status = ntdll.NtResumeProcess(ctypes.c_void_p(h))
+        k32.CloseHandle(ctypes.c_void_p(h))
+        return status == 0
+    except Exception:
+        return False
+
+
 def _default_lock_workstation():
     """Windows 锁屏（LockWorkStation）；非 Windows 抛异常由调用方记录。"""
     if os.name != "nt":
@@ -102,6 +170,7 @@ import mouth  # 嘴巴生成层（add-mouth-token-stream）：任务结果 LLM �
 import echo_guard as echo_guard_mod  # 人机同说区分 / 防自循环回声防火墙（add-echo-guard）
 import realtime_chat as rtc_mod  # 原生实时语音对话（add-realtime-chat）：qwen-audio 端到端语音会话，多轮连续聊
 import echo_cancel as aec_mod  # 本地 AEC 回声消除 + 双讲打断（add-realtime-aec）：电脑说话时也能开口打断
+import confirm_gate as confirm_mod  # 敏感操作确认闸（add-confirm-gate）：删文件/发送/支付等执行前暂停等确认
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FREEFFALL_DIR = os.path.join(HERE, "src-freefall")
@@ -407,6 +476,14 @@ class Bridge:
         self._echo_guard = None      # 播报文本账本（add-echo-guard：拼音级回声/双讲判定，惰性建）
         self._echo_block_logged = False   # 本轮已打印过 [回声拦截]
         self._echo_replace_logged = False  # 本轮已打印过 [双讲]（播后剥离）
+        # 敏感操作确认闸（add-confirm-gate，v0.38.0）：命中敏感词执行前暂停等待「确认/取消」
+        self._confirm_lock = threading.Lock()
+        self._confirm_pending = False   # 正在等主人确认（on_sentence 据此只收确认词）
+        self._confirm_event = None      # threading.Event：确认词到达置位
+        self._confirm_result = None     # 'yes' | 'no'
+        self._confirm_meta = None       # {task, reason, source, deadline}
+        self._confirm_task_approved = False  # 本轮任务已在执行前确认过（动作级不再重复问）
+        self.confirm_stat = {"asked": 0, "yes": 0, "no": 0, "timeout": 0}
         # 常驻桌面壳（add-desktop-shell）：--shell on 时 run() 开头启动，off 时保持 None 零开销
         self.shell = None
         self._shell_stop_hold_until = 0.0  # 「已停止」展示保持截止（避免立刻被 idle 覆盖）
@@ -1078,6 +1155,143 @@ class Bridge:
         self.quit_requested = True
         return False
 
+    # ---- 敏感操作确认闸（add-confirm-gate）：命中 → 暂停等「确认/取消」→ 超时自动取消 ----
+
+    def _confirm_on(self):
+        return str(getattr(self.args, "confirm", "off") or "off").strip().lower() == "on"
+
+    def _confirm_timeout(self):
+        try:
+            t = float(getattr(self.args, "confirm_timeout", confirm_mod.DEFAULT_CONFIRM_TIMEOUT))
+        except (TypeError, ValueError):
+            t = confirm_mod.DEFAULT_CONFIRM_TIMEOUT
+        return t if t > 0 else confirm_mod.DEFAULT_CONFIRM_TIMEOUT
+
+    def _confirm_keywords(self):
+        """敏感词表覆盖：None=用 confirm_gate 当前生效词表（内置 + apply_settings/configure 注入的额外词）；
+        传了额外词时有交集以「内置表 + 额外词」并集为准（不替换内置表，避免 --confirm-keywords 反而丢掉「删除」）。"""
+        kw = getattr(self.args, "confirm_keywords", None)
+        if not kw:
+            return None
+        if isinstance(kw, str):
+            extra = list(_parse_words(kw))
+        else:
+            extra = [str(x).strip() for x in kw if str(x).strip()]
+        if not extra:
+            return None
+        base = tuple(confirm_mod.effective_keywords())
+        merged = list(base) + [k for k in extra if k not in base]
+        return tuple(merged) or None
+
+    async def _confirm_ask(self, task_text, reason, trace=None, timeout=None, source="执行前"):
+        """播报确认句并等待主人确认（async；供任务前直接 await，或执行器线程经 confirm_action 调度）。
+        返回 True=确认继续 / False=取消或超时。结果写 trace：stage `confirm`（确认闸）+ outcome 确认通过/确认取消/确认超时。"""
+        own = trace is None
+        if own:
+            trace = self._h().begin(task_text, "确认闸")
+        to = float(timeout) if timeout is not None else self._confirm_timeout()
+        if to <= 0:
+            to = confirm_mod.DEFAULT_CONFIRM_TIMEOUT
+        ev = threading.Event()
+        with self._confirm_lock:
+            self._confirm_event = ev
+            self._confirm_result = None
+            self._confirm_pending = True
+            self._confirm_meta = {"task": str(task_text or ""), "reason": reason, "source": source,
+                                  "deadline": time.time() + to}
+            self.confirm_stat["asked"] += 1
+        prompt = confirm_mod.confirm_prompt(task_text, reason, to)
+        print(f"  [确认闸] 命中敏感（{reason}）→ 暂停等确认 {to:g}s：{_short_reason(task_text, 40)}", flush=True)
+        ok = False
+        try:
+            await self._announce(trace, prompt)
+            try:
+                got = await asyncio.to_thread(ev.wait, to)
+            except Exception:
+                got = False
+            res = "yes" if (got and self._confirm_result == "yes") else (
+                "no" if (got and self._confirm_result == "no") else "timeout")
+            with trace.stage("confirm") as csp:
+                if res == "yes":
+                    self.confirm_stat["yes"] += 1
+                    ok = True
+                    if source == "执行前":
+                        self._confirm_task_approved = True
+                    csp.note = f"确认通过·{reason}"
+                    print("  [确认闸] 已确认 → 继续执行", flush=True)
+                    trace.set_outcome("确认通过")
+                elif res == "no":
+                    self.confirm_stat["no"] += 1
+                    csp.note = f"已取消·{reason}"
+                    print("  [确认闸] 主人取消 → 不执行", flush=True)
+                    trace.set_outcome("确认取消")
+                else:
+                    self.confirm_stat["timeout"] += 1
+                    csp.note = f"超时{to:g}s·{reason}"
+                    print(f"  [确认闸] {to:g}s 无回应 → 自动取消", flush=True)
+                    trace.set_outcome("确认超时")
+            if not ok:
+                await self._announce(trace, "已取消，没有执行。")
+        finally:
+            with self._confirm_lock:
+                self._confirm_pending = False
+                self._confirm_event = None
+                self._confirm_result = None
+                self._confirm_meta = None
+            if own:
+                self._h().finish(trace)
+        return ok
+
+    def confirm_action(self, task_text, action, proc=None, window_title=None):
+        """动作级确认闸（执行器线程调用，任意线程安全）：敏感动作前挂起子进程 → 调度到事件循环等确认。
+        返回 True 放行（含未命中/确认通过/本轮任务已确认过）；False 取消或超时（调用方应杀子进程收尾）。"""
+        if not self._confirm_on():
+            return True
+        sens, why = confirm_mod.is_sensitive(task_text, action=action, window_title=window_title,
+                                             keywords=self._confirm_keywords())
+        if not sens:
+            return True
+        with self._confirm_lock:
+            if self._confirm_pending:
+                print(f"  [确认闸] 已有确认在等待 → 安全侧取消并行动作：{_short_reason(action, 30)}", flush=True)
+                return False
+            if self._confirm_task_approved:
+                return True
+        loop = getattr(self, "loop", None)
+        if loop is None or not loop.is_running():
+            print(f"  [确认闸] 无法等待确认（事件循环未运行）→ 安全侧取消动作：{_short_reason(action, 30)}",
+                  flush=True)
+            return False
+        suspended = False
+        if proc is not None:
+            suspended = _suspend_process(proc)
+            if suspended:
+                print(f"  [确认闸] 已挂起执行器子进程 wait 确认（动作：{_short_reason(action, 30)}）", flush=True)
+            else:
+                print("  [确认闸] 挂起子进程失败 → 继续等确认（可能已执行到该动作）", flush=True)
+        ok = False
+        to = self._confirm_timeout()
+        try:
+            fut = asyncio.run_coroutine_threadsafe(
+                self._confirm_ask(task_text, why, trace=None, timeout=to, source="动作前"), loop)
+            ok = bool(fut.result(timeout=to + 10.0))
+        except Exception as e:
+            print(f"  [确认闸] 等待确认异常（{type(e).__name__}: {e}）→ 安全侧取消动作", flush=True)
+            ok = False
+        finally:
+            if ok:
+                if suspended:
+                    _resume_process(proc)
+                    print("  [确认闸] 已恢复执行器子进程继续执行", flush=True)
+            else:
+                try:
+                    if proc is not None and proc.poll() is None:
+                        proc.kill()
+                        print("  [确认闸] 已终止执行器子进程（未确认动作不执行）", flush=True)
+                except Exception:
+                    pass
+        return ok
+
     # ---- 短指令快路径（add-fast-command-path）：5 类确定短命令本地直办，其余回退原执行器 ----
 
     def _fast_cmd_on(self):
@@ -1620,6 +1834,7 @@ class Bridge:
         self._pending_mail_meta = None
         prep = asyncio.Event()          # 本任务的待执行取消信号（进 hand 前有效）
         self._prep_cancel = prep
+        self._confirm_task_approved = False  # 确认闸：本轮任务尚未确认（执行前确认通过后才置 True）
         try:
             identity = "owner"
             # 声纹门（提案 add-voiceprint-gate）：非主人语音丢弃，不执行。
@@ -1804,6 +2019,13 @@ class Bridge:
                 trace.set_outcome("已取消（待执行）")
                 print("  [提示] 已取消待执行任务（尚未开始执行）", flush=True)
                 return
+            # 敏感操作确认闸（add-confirm-gate）：--confirm on 且任务文本命中敏感词 → 播报确认句等主人确认
+            if self._confirm_on():
+                sens, why = confirm_mod.is_sensitive(cleaned, keywords=self._confirm_keywords())
+                if sens:
+                    if not await self._confirm_ask(cleaned, why, trace):
+                        self.last_end = time.time()
+                        return
             # 短指令快路径（add-fast-command-path）：5 类确定短命令本地被模板整句命中 → 本地直办，
             # 不起 freefall 子进程、不调 planner；未命中/护栏拦下/关闭/dry-run/fake-busy 一律照旧走执行器
             fast_hit = None
@@ -1852,7 +2074,12 @@ class Bridge:
                     self.q.get_nowait()
                 acts = list(getattr(self, "last_actions", None) or [])
                 ok_task = (rc == 0) and not cancelled
-                trace.set_outcome("已取消" if cancelled else ("任务成功" if ok_task else "任务失败"))
+                if cancelled:
+                    trace.set_outcome("已取消")
+                elif self._confirm_task_approved:
+                    trace.set_outcome("确认通过" if ok_task else "确认通过·任务失败")
+                else:
+                    trace.set_outcome("任务成功" if ok_task else "任务失败")
                 if cancelled:
                     return
                 # 播报段：任务结果说给用户听（console 打印 / off 静默）
@@ -1903,6 +2130,7 @@ class Bridge:
                 self._prep_cancel = None
             if own_trace:
                 self._h().finish(trace)
+            self._confirm_task_approved = False  # 确认闸：本轮任务确认状态随任务结束清掉
             self._shell_idle()  # 桌面壳：本轮收尾回空闲态（邮箱有待接力/仍在执行则保持）
             self._kick_mailbox()  # 指令邮箱：任务结束（含取消/失败）后接力排队的话
 
@@ -1934,6 +2162,24 @@ class Bridge:
 
     async def on_sentence(self, text, src="", ear_ms=None, ear_note=""):
         """一句话的编排入口（语音 fire / 文字）：建轮次轨迹 → 闸门段 → 执行链路 → 收口打印 digest。"""
+        # 确认闸等待中（add-confirm-gate）：只收确认词（确认/取消…）；其余话不执行（吞掉）
+        if getattr(self, "_confirm_pending", False):
+            wake_c = _wake_list(self.args.wake)
+            bare_c = text
+            if wake_c:
+                bare_c = strip_wake(strip_wake_prefix(_norm_for_wake(text), wake_c), wake_c)
+            res = confirm_mod.match_confirm(bare_c)
+            if res is None:
+                print(f"  [确认闸] 等待确认中，忽略「{_short_reason(text, 30)}」（请说 确认 / 取消）",
+                      flush=True)
+                return
+            ev = getattr(self, "_confirm_event", None)
+            self._confirm_result = res
+            if ev is not None:
+                ev.set()
+            print(f"  [确认闸] 听到「{_short_reason(text, 20)}」→ {'确认' if res == 'yes' else '取消'}",
+                  flush=True)
+            return
         wake = _wake_list(self.args.wake)
         norm = _norm_for_wake(text)
         tag = f" | {src}" if src else ""
@@ -2034,6 +2280,11 @@ class Bridge:
                 _hk = str(getattr(self.args, "stop_hotkey", "") or "ctrl+alt+space")
             print(f"[壳] 桌面壳=开：Stop 热键 {_hk} 随时刹停（同喊「停」）；置顶半透明浮层显示 状态+当前任务，"
                   f"点 Stop 即停；托盘图标=pystray（可选，缺失降级无托盘）", flush=True)
+        if self._confirm_on():
+            _nkw = len(confirm_mod.effective_keywords(self._confirm_keywords()))
+            print(f"[确认闸] 开：删文件/清空/发送/提交/支付/转账/关机/重启/卸载/关闭未保存… 命中 → 执行前暂停并播报确认，"
+                  f"说「确认」继续 / 「取消」放弃，{self._confirm_timeout():g}s 无回应自动取消"
+                  f"（{_nkw} 个敏感词；--confirm off 关闭）", flush=True)
         if self._fast_cmd_on():
             print(f"[快路径] 开：{fast_cmd.describe()}（--fast-cmd off 关闭）", flush=True)
         else:
@@ -2505,6 +2756,10 @@ class Bridge:
 
         async def fire(text, src, ear_ms=None):
             try:
+                if getattr(self, "_confirm_pending", False):
+                    self.tainted = False
+                    await self.on_sentence(text, src, ear_ms=ear_ms)
+                    return
                 # 执行中/收尾期开始的句子：转写完成事件往往拖到任务结束后才到，
                 # 不过滤会被跟进窗口放行成新任务（实测「等人要赔偿」事故）。
                 # 停止词例外——执行中喊停必须放行刹车。
@@ -3110,6 +3365,34 @@ def apply_settings(args, cfg):
     if hk is None:
         hk = cfg.get("stop_hotkey", "ctrl+alt+space")
     args.stop_hotkey = str(hk or "ctrl+alt+space").strip() or "ctrl+alt+space"
+    # 敏感操作确认闸（add-confirm-gate）：on|off 默认 off；超时/词表 CLI > toml > 默认
+    cfv = getattr(args, "confirm", None)
+    if cfv is None:
+        cfv = cfg.get("confirm", "off")
+    args.confirm = "on" if str(cfv).strip().lower() in ("on", "true", "1", "yes", "开") else "off"
+    cft = getattr(args, "confirm_timeout", None)
+    if cft is None:
+        cft = cfg.get("confirm_timeout", confirm_mod.DEFAULT_CONFIRM_TIMEOUT)
+    try:
+        args.confirm_timeout = max(0.2, float(cft))
+    except (TypeError, ValueError):
+        args.confirm_timeout = confirm_mod.DEFAULT_CONFIRM_TIMEOUT
+    ck = getattr(args, "confirm_keywords", None)
+    if ck is None:
+        ck = cfg.get("confirm_keywords")
+    extra_kw = sorted(_parse_words(ck))
+    cy = getattr(args, "confirm_words", None)
+    if cy is None:
+        cy = cfg.get("confirm_yes_words")
+    yes_w = sorted(_parse_words(cy)) if cy is not None else None
+    cn = getattr(args, "confirm_no_words", None)
+    if cn is None:
+        cn = cfg.get("confirm_no_words")
+    no_w = sorted(_parse_words(cn)) if cn is not None else None
+    confirm_mod.configure(extra_keywords=extra_kw, yes_words=yes_w, no_words=no_w)
+    args.confirm_keywords = extra_kw
+    args.confirm_yes_words = yes_w
+    args.confirm_no_words = no_w
     return {"wake": wakes, "wake_src": wake_src, "followup_sec": FOLLOWUP_SEC,
             "wake_join_sec": WAKE_JOIN_SEC, "vad_thr": VAD_THR, "stop_words": len(STOP_WORDS),
             "kws": args.kws, "kws_thr": args.kws_thr, "roi": args.roi, "mem": args.mem,
@@ -3145,7 +3428,9 @@ def apply_settings(args, cfg):
             "chat_tasks": getattr(args, "chat_tasks", "async"),
             "mem_distill": args.mem_distill, "distill_batch": args.distill_batch,
             "distill_queue": args.distill_queue,
-            "shell": args.shell, "stop_hotkey": args.stop_hotkey}
+            "shell": args.shell, "stop_hotkey": args.stop_hotkey,
+            "confirm": args.confirm, "confirm_timeout": args.confirm_timeout,
+            "confirm_keywords": args.confirm_keywords}
 
 def main():
     ap = argparse.ArgumentParser()
@@ -3305,6 +3590,15 @@ def main():
                          "+置顶半透明状态浮层（显示 状态+当前任务，点 Stop 即停）；off=纯控制台（零改动）")
     ap.add_argument("--stop-hotkey", default=None,
                     help="桌面壳全局 Stop 热键(默认 bridge.toml 或 ctrl+alt+space)：如 ctrl+alt+space / ctrl+shift+s")
+    ap.add_argument("--confirm", choices=("on", "off"), default=None,
+                    help="敏感操作确认闸(默认 bridge.toml 或 off)：on=删文件/发送/支付/关机等敏感操作执行前暂停，"
+                         "播报确认句等主人说「确认/取消」，超时自动取消；off=旧行为不打扰")
+    ap.add_argument("--confirm-timeout", type=float, default=None,
+                    help="确认闸等待秒数(默认 bridge.toml 或 8.0)：超时无回应自动取消")
+    ap.add_argument("--confirm-keywords", default=None,
+                    help="额外敏感词(逗号分隔，追加到内置表；如 爆破,抹掉)")
+    ap.add_argument("--confirm-words", default=None,
+                    help="确认词表覆盖(逗号分隔，默认 确认/确定/继续/好的/可以/执行/同意…；拒绝词另见 toml)")
     ap.add_argument("--trace-file", default=None,
                     help="编排 trace JSONL 路径(默认：开日志时写 <log-dir>/traces.jsonl；--no-log 则不写)")
     ap.add_argument("--no-log", action="store_true", help="关闭会话日志落盘")
@@ -3345,6 +3639,7 @@ def main():
               f"eyes={eff['eyes']} watch={eff['watch']} ctx={eff['eyes_context']} "
               f"mailbox={eff['mailbox']}(max{eff['mailbox_max']}) "
               f"shell={eff.get('shell', 'off')}({eff.get('stop_hotkey', '-')}) "
+              f"confirm={eff.get('confirm', 'off')}({eff.get('confirm_timeout', 8.0):g}s) "
               f"distill={eff['mem_distill']}({eff['distill_batch']}条/批) 停止词={eff['stop_words']}个", flush=True)
     try:
         asyncio.run(Bridge(args).run())

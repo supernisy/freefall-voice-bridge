@@ -32,7 +32,7 @@ from stream_tts import split_sentences
 STAGES = ("ear", "gate", "voiceprint", "memory", "hand", "broadcast", "persist")
 STAGE_LABELS = {
     "ear": "耳朵", "gate": "闸门", "voiceprint": "声纹", "memory": "记忆",
-    "hand": "执行", "broadcast": "播报", "persist": "落档",
+    "hand": "执行", "broadcast": "播报", "persist": "落档", "confirm": "确认闸",
 }
 STAGE_ORDER = {n: i for i, n in enumerate(STAGES)}
 TEXT_MAX = 80          # trace 中用户话语最大字符数（单行）
