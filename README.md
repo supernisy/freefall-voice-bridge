@@ -489,6 +489,20 @@ python voice_bridge.py --text - --confirm on --confirm-timeout 1.0 --dry-run --n
 - **零改动**：默认 `--confirm off`，不开完全同以前
 - 测试：`test_confirm_gate.py` **157/157**（纯函数 / 任务前 通过·取消·超时 / 确认期间吞话 / 动作级挂起恢复与杀进程 / Freefall·Skydive·Pulse 三执行器接入 / 假 ASR 语音整链路 / 配置与 CLI）；真机安全冒烟用 `--dry-run` 不真删文件：删除句命中 → 1s 超时 → 自动取消、执行器未启动
 
+### 截图隐私脱敏：密码/支付/验证码窗口先打码再送模型（v0.41.0，`roi_hook/privacy_guard.py` + `--privacy on`）
+
+freefall 每轮把屏幕截图发给云端模型。上游只给 macOS 做了按 app 排除，Windows 没有——开着密码管理器、网银、支付页或验证码弹窗时，内容会原样上传。这一版在截图进入模型前，把标题命中敏感词的可见窗口区域打码（纯本地规则，不联网不调模型）：
+
+```bash
+python voice_bridge.py --text -             # 默认开：--privacy on
+python voice_bridge.py --privacy off        # 对比实验/排查时关掉
+```
+
+- **敏感窗口**：标题含 密码/凭据（bitwarden/1password/keepass/vault/私钥/助记词/2FA…）、支付/金融（支付/转账/支付宝/微信支付/网银/银行/信用卡…）、证件/验证码（验证码/身份证/社保/征信…）三类词；同组窗口标题只在变化时打印一行 `[隐私] 已对 N 个敏感窗口区域打码：…`，不刷屏
+- **怎么打码**：按 display 的坐标与帧尺寸换算（ROI 子区域同样成立），默认马赛克（24px 块），可配 `black` 纯黑；不动原图、无命中零副作用、枚举或补丁异常原图放行不阻断
+- **开关**：`--privacy on|off`（默认 on）> `bridge.toml privacy`；关掉时不加载补丁，截图逐像素一致
+- **自检**：`python test_privacy_guard.py`（55 项，合成图像 + 假后端 + 子进程开关；不碰真屏）
+
 ### 智能等待 + 截图减负：把「干等」和「传图」省回来（v0.40.0，`roi_hook/wait_patch.py` + `--smart-wait on`）
 
 最近 8 次 freefall 运行 51 条 timing 均值：模型推理 1361ms（34%）、传输 1191ms（30%）、执行+等待 1281ms（32%）、观测 124ms（3%）——「慢」里只有约 1/3 是模型，另有约 2/3 是 `wait MS` 干等和截图上传。这一版先省后两块（不改上游 freefall 源码，运行时补丁）：
@@ -811,7 +825,7 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 主人画像常驻槽（v0.34.0，add-owner-profile-slot）：`cabin_memory.py` L0 `owner_profile.md`（原子写 ≤600B）+ `profile_text` `[主人]` 段每轮必带（独立 200B，`--mem off`/guest 不注入）+ 口述「记住我叫…/以后叫我…/我习惯…/我喜欢…/我不吃…/我对…过敏」写画像不执行不落 L3 + CLI `profile show|edit|set`；`test_owner_profile.py` 53/53
 - [x] 对话与动手一条流（v0.32.0，add-chat-act-stream）：实时对话 `desktop_task` 异步回执「收到，我开始做了」+ 后台执行 + `[任务进展]/[任务完成]/[任务失败]` 旁白口语播报（忙时排队）+ AEC 插话取消任务不再播报；`--chat-tasks async|sync`（默认 async）；`test_realtime_chat.py` 165/165
 - [x] 执行中真改口·续做（v0.33.0，add-midtask-redirect）：`command_mailbox.amend` 拼「原任务+改口+当前屏幕状态继续」；`Bridge.last_task_text`/`_redirect_count`，刹停旧任务后续做、trace `改口续做`、`[改口] 承接` 日志；连续改口 >3 次降级普通排队；`test_mailbox_redirect.py` 29/29
-- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · P1-2 face-identity 人脸身份 ✅ · P1-3 memory-auto-sync 自动同步 ✅；P2-1 `add-desktop-shell` 桌面壳 ✅ · P2-2 `add-confirm-gate` 确认闸 ✅ · P2-3 `add-bench-suite` 基准评测 ✅（路线 10/10 全部交付归档）；S1 加速 `add-smart-wait-speedup` 智能等待 + 截图减负 ✅
+- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · P1-2 face-identity 人脸身份 ✅ · P1-3 memory-auto-sync 自动同步 ✅；P2-1 `add-desktop-shell` 桌面壳 ✅ · P2-2 `add-confirm-gate` 确认闸 ✅ · P2-3 `add-bench-suite` 基准评测 ✅（路线 10/10 全部交付归档）；S1 加速 `add-smart-wait-speedup` 智能等待 + 截图减负 ✅；S2 隐私边界 `add-screen-privacy` 截图脱敏 ✅
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 - [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
 - [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`

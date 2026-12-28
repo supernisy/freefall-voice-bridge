@@ -381,6 +381,7 @@ def make_bench_args(engine_spec, dry_run=False, overrides=None):
         "smart_wait": e.get("smart_wait") or "on",
         "max_edge": e.get("max_edge") or 1280,
         "jpeg_quality": e.get("jpeg_quality") or 70,
+        "privacy": e.get("privacy") or "on",
     }
     if overrides:
         for k, v in overrides.items():

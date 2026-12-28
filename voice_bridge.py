@@ -3164,6 +3164,11 @@ def apply_settings(args, cfg):
         args.jpeg_quality = max(30, min(95, int(jqv)))
     except (TypeError, ValueError):
         args.jpeg_quality = 70
+    # S2 隐私边界：截图脱敏（敏感窗口打码；CLI > toml > 默认 on；非法值回退 on）
+    pv = getattr(args, "privacy", None)
+    if pv is None:
+        pv = cfg.get("privacy", "on")
+    args.privacy = "off" if str(pv).strip().lower() in ("off", "false", "0", "no", "关") else "on"
     # 会话工作记忆（add-session-working-memory）：on|off 默认 on；轮数/有效期 CLI > toml > 默认
     wv = getattr(args, "workmem", None)
     if wv is None:
@@ -3429,6 +3434,7 @@ def apply_settings(args, cfg):
             "smart_wait": getattr(args, "smart_wait", "on"),
             "max_edge": getattr(args, "max_edge", 1280),
             "jpeg_quality": getattr(args, "jpeg_quality", 70),
+            "privacy": getattr(args, "privacy", "on"),
             "workmem": args.workmem,
             "workmem_turns": args.workmem_turns, "workmem_ttl": args.workmem_ttl,
             "asr": args.asr, "asr_model": args.asr_model,
@@ -3544,6 +3550,8 @@ def main():
                     help="截图长边上限像素 320~2560(默认 bridge.toml 或 1280；越小越省 token/流量)")
     ap.add_argument("--jpeg-quality", type=int, default=None,
                     help="截图 JPEG 质量 30~95(默认 bridge.toml 或 70)")
+    ap.add_argument("--privacy", choices=("on", "off"), default=None,
+                    help="截图隐私脱敏(默认 bridge.toml 或 on)：发送给模型前把密码/支付/验证码等敏感窗口区域打码")
     ap.add_argument("--asr", choices=("dashscope", "local"), default=None,
                     help="输入层 ASR 通道(默认 bridge.toml 或 dashscope)：dashscope=云端实时 WS；local=本地 SenseVoice 离线(CPU 无 key)")
     ap.add_argument("--asr-model", default=None,
@@ -3667,6 +3675,7 @@ def main():
               f"跟进={eff['followup_sec']:.0f}s 拼接={eff['wake_join_sec']:.0f}s "
               f"vad_thr={eff['vad_thr']} kws={eff['kws']} roi={eff['roi']} mem={eff['mem']} "
               f"smart_wait={eff.get('smart_wait', 'on')} shot={eff.get('max_edge', 1280)}x{eff.get('jpeg_quality', 70)} "
+              f"privacy={eff.get('privacy', 'on')} "
               f"asr={eff['asr']} planner={eff['planner_model']} "
               f"workmem={eff['workmem']}({eff['workmem_turns']}轮/{eff['workmem_ttl']:.0f}s) "
               f"engine={eff.get('engine') or '-'} executor={eff['executor']} "
