@@ -489,6 +489,23 @@ python voice_bridge.py --text - --confirm on --confirm-timeout 1.0 --dry-run --n
 - **零改动**：默认 `--confirm off`，不开完全同以前
 - 测试：`test_confirm_gate.py` **157/157**（纯函数 / 任务前 通过·取消·超时 / 确认期间吞话 / 动作级挂起恢复与杀进程 / Freefall·Skydive·Pulse 三执行器接入 / 假 ASR 语音整链路 / 配置与 CLI）；真机安全冒烟用 `--dry-run` 不真删文件：删除句命中 → 1s 超时 → 自动取消、执行器未启动
 
+### 环境体检：一条命令看清哪里没配好（v0.42.0，`doctor.py`）
+
+换机、重装、升级后不确定环境是否就绪——不用翻文档猜，跑一次体检：
+
+```bash
+python doctor.py                 # 8 组检查 + 汇总（只读、不联网、不碰桌面）
+python doctor.py --json          # 机器可读 JSON（tool/results/summary）
+python doctor.py --only env,deps # 只看某几组：env/files/deps/config/keys/assets/tools/online
+python doctor.py --online        # 额外试一次模型网关连通（HTTP 200/延迟）
+```
+
+- **8 组检查**：`env` Python 版本/venv → `files` 核心脚本存在且可编译 → `deps` 核心依赖（PIL/numpy/win32gui/win32api/psutil/mss 缺失算 FAIL）与可选依赖（cv2/onnxruntime/pystray/sherpa_onnx/sounddevice 缺失只 WARN）→ `config` `bridge.toml` 可解析、各开关与数值合法、`engine` 档位存在 → `keys` 只报「已设置（长度 N）」绝不打印值 → `assets` 声纹/人脸模型/KWS/记忆库/logs 可写 → `tools` git/终端工具/edge-tts 与 freefall 解释器/源码 → `online` 可选网关连通
+- **退出码**：0 = 无 FAIL（可带 WARN）｜1 = 有 FAIL｜2 = 参数错（未知 `--only` 组）
+- **容错**：doctor 自身永不抛异常；某项检查炸了记为 FAIL 条目，其余照跑
+- **本机实测**：`doctor.py` → 42 通过 / 2 警告（pystray、edge-tts 未安装）/ 0 失败，45 项 0.13s；`--only online --online` → 模型网关可达 HTTP 200（203ms）
+- **自检**：`python test_doctor.py`（45/45：假检查项/异常/临时配置坏值/keys/CLI）
+
 ### 截图隐私脱敏：密码/支付/验证码窗口先打码再送模型（v0.41.0，`roi_hook/privacy_guard.py` + `--privacy on`）
 
 freefall 每轮把屏幕截图发给云端模型。上游只给 macOS 做了按 app 排除，Windows 没有——开着密码管理器、网银、支付页或验证码弹窗时，内容会原样上传。这一版在截图进入模型前，把标题命中敏感词的可见窗口区域打码（纯本地规则，不联网不调模型）：
@@ -825,7 +842,7 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 主人画像常驻槽（v0.34.0，add-owner-profile-slot）：`cabin_memory.py` L0 `owner_profile.md`（原子写 ≤600B）+ `profile_text` `[主人]` 段每轮必带（独立 200B，`--mem off`/guest 不注入）+ 口述「记住我叫…/以后叫我…/我习惯…/我喜欢…/我不吃…/我对…过敏」写画像不执行不落 L3 + CLI `profile show|edit|set`；`test_owner_profile.py` 53/53
 - [x] 对话与动手一条流（v0.32.0，add-chat-act-stream）：实时对话 `desktop_task` 异步回执「收到，我开始做了」+ 后台执行 + `[任务进展]/[任务完成]/[任务失败]` 旁白口语播报（忙时排队）+ AEC 插话取消任务不再播报；`--chat-tasks async|sync`（默认 async）；`test_realtime_chat.py` 165/165
 - [x] 执行中真改口·续做（v0.33.0，add-midtask-redirect）：`command_mailbox.amend` 拼「原任务+改口+当前屏幕状态继续」；`Bridge.last_task_text`/`_redirect_count`，刹停旧任务后续做、trace `改口续做`、`[改口] 承接` 日志；连续改口 >3 次降级普通排队；`test_mailbox_redirect.py` 29/29
-- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · P1-2 face-identity 人脸身份 ✅ · P1-3 memory-auto-sync 自动同步 ✅；P2-1 `add-desktop-shell` 桌面壳 ✅ · P2-2 `add-confirm-gate` 确认闸 ✅ · P2-3 `add-bench-suite` 基准评测 ✅（路线 10/10 全部交付归档）；S1 加速 `add-smart-wait-speedup` 智能等待 + 截图减负 ✅；S2 隐私边界 `add-screen-privacy` 截图脱敏 ✅
+- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · P1-2 face-identity 人脸身份 ✅ · P1-3 memory-auto-sync 自动同步 ✅；P2-1 `add-desktop-shell` 桌面壳 ✅ · P2-2 `add-confirm-gate` 确认闸 ✅ · P2-3 `add-bench-suite` 基准评测 ✅（路线 10/10 全部交付归档）；S1 加速 `add-smart-wait-speedup` 智能等待 + 截图减负 ✅；S2 隐私边界 `add-screen-privacy` 截图脱敏 ✅；S3 产品化 `add-doctor-check` 环境体检 doctor ✅
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 - [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
 - [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`
