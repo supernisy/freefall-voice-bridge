@@ -489,6 +489,16 @@ python voice_bridge.py --text - --confirm on --confirm-timeout 1.0 --dry-run --n
 - **零改动**：默认 `--confirm off`，不开完全同以前
 - 测试：`test_confirm_gate.py` **157/157**（纯函数 / 任务前 通过·取消·超时 / 确认期间吞话 / 动作级挂起恢复与杀进程 / Freefall·Skydive·Pulse 三执行器接入 / 假 ASR 语音整链路 / 配置与 CLI）；真机安全冒烟用 `--dry-run` 不真删文件：删除句命中 → 1s 超时 → 自动取消、执行器未启动
 
+### 主人动键鼠就自动让出（上游自带，live 模式一直生效；v0.42.1 起终端能看到提示）
+
+不用另写「人碰键鼠暂停」——上游 `freefall run --live` 默认带只监听、不拦截的输入监控（`UserInputMonitor`，Windows 用低级键盘/鼠标钩子；freefall 自己的注入事件带标记会被忽略）：
+
+- 你动键盘/鼠标 → 当前这一步被跳过、让出给你（上游原话：`your input pauses the agent`）
+- 1 秒内连按两次 **Esc** → kill switch，停掉整个任务
+- 我们的桥在 live 模式不传 `--no-tap`（只有 `--dry-run` 传），所以它一直开着；终端现在会显示 `input tap on: Esc twice within 1 s stops everything; your input pauses the agent` 与 `KILL SWITCH...`
+- 语音侧的刹车更快：喊「停」/ 全局 Stop 热键 Ctrl+Alt+Space（v0.37.0）
+- 真机只读验证：`UserInputMonitor(KillSwitch()).start()` 0.02s 就绪、`error=None`、线程存活、`stop()` 干净
+
 ### 环境体检：一条命令看清哪里没配好（v0.42.0，`doctor.py`）
 
 换机、重装、升级后不确定环境是否就绪——不用翻文档猜，跑一次体检：

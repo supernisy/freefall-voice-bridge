@@ -187,7 +187,7 @@ class FreefallExecutor(Executor):
             # gate 行只在被拒时展示（allow 太刷屏），其余关键行实时滚动
             if "gate:" in clean and not any(k in clean for k in ("deny", "refus", "blocked")):
                 continue
-            if any(k in clean for k in ("task:", "cmd ", "result:", "turn ", "error", "Error", "ROI", "[等待]", "[隐私]")):
+            if any(k in clean for k in ("task:", "cmd ", "result:", "turn ", "error", "Error", "ROI", "[等待]", "[隐私]", "input tap", "KILL SWITCH")):
                 print("  " + clean[:175], flush=True)
         rc = p.wait(timeout=180)
         if blocked:

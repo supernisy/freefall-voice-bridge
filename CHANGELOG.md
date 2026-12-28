@@ -5,6 +5,9 @@
 
 ## [Unreleased]
 
+### Changed
+- **主人动键鼠自动让出：确认上游已自带 + 转发提示行（v0.42.1）**：查上游 `freefall run --live` 发现它默认启用只监听不拦截的输入监控（`freefall/act/interrupt.py` 的 `UserInputMonitor`，Windows 走 WH_KEYBOARD_LL/WH_MOUSE_LL，自己的注入带 `OUR_TAG` 被忽略）：`--live` 下主人动键盘/鼠标 → `brain.interrupt`（跳过当前动作、让出），1 秒内连按两次 Esc → kill switch 停整个任务。我们的 `FreefallExecutor.build_cmd` 在 live 模式**没有**传 `--no-tap`（只有 `--dry-run` 传），所以这条能力一直默认生效；`--no-confirm --yes-live` 不影响它。真机只读验证：freefall venv 里 `UserInputMonitor(KillSwitch()).start()` → 0.02s 就绪、`error=None`、线程存活、`stop()` 正常。`executors.py`：输出过滤白名单增加 `input tap` 与 `KILL SWITCH`，终端能看到 `input tap on: Esc twice within 1 s stops everything; your input pauses the agent` 与 kill switch 提示。
+
 ### Fixed
 - **基准评测 `show_desktop` 判据修复（v0.39.1）**：`bench_engine.list_visible_window_titles()` 跳过 `ApplicationFrameWindow` —— Win+D 显示桌面后 UWP 窗口（设置 / Nahimic 等）的 `IsIconic` 仍为 False，原判据把它们算作「可见窗口」导致真机 e2e 误判失败；现在只统计普通 Win32 顶层窗口（记事本/画图/资源管理器等）。`test_bench_suite.py` 新增 fake win32gui 过滤用例（**112/112**）。真机全量 e2e `--engine freefall` 7 项 **6/7 通过**（平均总耗时 12.24s / 首动作 3.45s；剩余 `screenshot_desktop` 是模型能力失败——把 ~450 字符 PowerShell 塞进 Win+R 超 259 字符上限被截断，未验证仍宣称已保存）。
 
