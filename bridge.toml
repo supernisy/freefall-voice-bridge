@@ -30,6 +30,12 @@ kws_score = 1.0
 #   on  = 开启（默认；实测图像 token -66%，任务成功率不变，连续 2 轮未命中自动回退全屏）
 #   off = 关闭（每轮全屏 1280 长边）
 roi = "on"
+# S1 加速（默认开，可关/可调）：智能等待 + 截图减负
+#   smart_wait：freefall 的 `wait MS` 不再无条件干等满——每 0.1s 看缩略图，画面变化且稳定即继续（最多等满 MS）
+#   max_edge / jpeg_quality：给模型的截图长边上限与 JPEG 质量（1280/70；降到 1024/60 约省 35% 图像 token 与 45% 流量）
+smart_wait = "on"
+max_edge = 1280
+jpeg_quality = 70
 
 # 座舱记忆档位（memory-source-policy）：电脑专属管家的记忆口径（座舱库自包含，本机维护）
 #   auto = 默认：座舱库 管家层 L1~L3（偏好/场景/经历）召回+落档；背景底库 L4 仅主人显式记忆意图才查
@@ -39,8 +45,10 @@ mem = "auto"
 
 # 发动机档位（add-engine-profiles，v0.30.0）：换发动机（执行器+大脑+网关+key）只改这一个名字
 #   内置档：freefall（默认：freefall + qwen3.8-flash）/ freefall-max（同 freefall，大脑换 qwen4-max 慢而强）/
+#           pulse（流式看屏执行器：持续抓帧+变化门控+JSON 动作循环）/
 #           skydive（官方/更强 computer-use agent 适配器，未安装安全返回 127）
 #   自定义档：在下方 [engines.名字] 写 executor / planner_model / planner_base_url / planner_key_env / skydive_cmd
+#            / smart_wait / max_edge / jpeg_quality
 #   自检：python voice_bridge.py --list-engines        切换：--engine freefall-max 或这里写 engine = "..."
 #   优先级：显式命令行参数 > 发动机档 > 本文件顶层字段 > 内置默认
 # engine = "freefall-max"

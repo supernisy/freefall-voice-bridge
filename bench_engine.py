@@ -378,6 +378,9 @@ def make_bench_args(engine_spec, dry_run=False, overrides=None):
         "pulse_change_thr": 1.0,
         "pulse_max_turns": 12,
         "pulse_timeout": 60.0,
+        "smart_wait": e.get("smart_wait") or "on",
+        "max_edge": e.get("max_edge") or 1280,
+        "jpeg_quality": e.get("jpeg_quality") or 70,
     }
     if overrides:
         for k, v in overrides.items():
@@ -669,7 +672,7 @@ def run_bench(engine="freefall", ids=None, timeout=None, *, tasks=None, out_dir=
         n += 1
     spec_out = {}
     for k in ("name", "executor", "planner_model", "planner_base_url", "planner_key_env",
-              "skydive_cmd", "note", "source"):
+              "skydive_cmd", "smart_wait", "max_edge", "jpeg_quality", "note", "source"):
         if k in spec:
             spec_out[k] = spec.get(k)
     payload = {

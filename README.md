@@ -489,6 +489,21 @@ python voice_bridge.py --text - --confirm on --confirm-timeout 1.0 --dry-run --n
 - **零改动**：默认 `--confirm off`，不开完全同以前
 - 测试：`test_confirm_gate.py` **157/157**（纯函数 / 任务前 通过·取消·超时 / 确认期间吞话 / 动作级挂起恢复与杀进程 / Freefall·Skydive·Pulse 三执行器接入 / 假 ASR 语音整链路 / 配置与 CLI）；真机安全冒烟用 `--dry-run` 不真删文件：删除句命中 → 1s 超时 → 自动取消、执行器未启动
 
+### 智能等待 + 截图减负：把「干等」和「传图」省回来（v0.40.0，`roi_hook/wait_patch.py` + `--smart-wait on`）
+
+最近 8 次 freefall 运行 51 条 timing 均值：模型推理 1361ms（34%）、传输 1191ms（30%）、执行+等待 1281ms（32%）、观测 124ms（3%）——「慢」里只有约 1/3 是模型，另有约 2/3 是 `wait MS` 干等和截图上传。这一版先省后两块（不改上游 freefall 源码，运行时补丁）：
+
+```bash
+python voice_bridge.py --text - --smart-wait on --max-edge 1024 --jpeg-quality 60   # 默认即开：on / 1280 / 70
+python voice_bridge.py --smart-wait off                                             # 关掉补丁，行为与上游完全一致
+```
+
+- **智能等待**：`wait 1500` 不再无条件睡满——每 ~100ms 抓一张 64×40 灰度缩略图与基线比较，≥4 格灰度差 ≥10 视为画面变了，变化后再稳 ~120ms 就提前继续；画面一直没变则等满（与原行为一致）；截图不可用 / 抓帧异常 / 已刹车回退原路径，不抛错不改事件顺序；日志 `[等待] wait 1500ms → 320ms（提前）`
+- **截图减负**：送给模型的截图长边上限 `--max-edge`（默认 1280，320~2560）与 JPEG 质量 `--jpeg-quality`（默认 70，30~95）；降到 1024/60 约省 35% 图像 token 与 45% 流量
+- **优先级与开关**：CLI > 发动机档位（`[engines.名字]` 里写 `smart_wait/max_edge/jpeg_quality`）> `bridge.toml`（`smart_wait="on"` / `max_edge=1280` / `jpeg_quality=70`）> 默认；`FREEFALL_SMART_WAIT=off` 不加载补丁
+- **实测**：真机单任务 `wait 1500 → 550~680ms`、`wait 2000 → 503ms`；全量 A/B 对照待跑
+- **自检**：`python test_smart_wait.py`（42 项，假抓帧/假时钟，不碰真屏）
+
 ### 换发动机基准评测：同一把尺子量谁快谁稳（v0.39.0，`bench_engine.py`）
 
 换了模型或执行器，不想只凭「好像快了」——用固定任务集自动计时、自动判成败、出对照表：
@@ -796,7 +811,7 @@ python vp_gate.py test x.wav                   # 测一段音频（16k mono wav�
 - [x] 主人画像常驻槽（v0.34.0，add-owner-profile-slot）：`cabin_memory.py` L0 `owner_profile.md`（原子写 ≤600B）+ `profile_text` `[主人]` 段每轮必带（独立 200B，`--mem off`/guest 不注入）+ 口述「记住我叫…/以后叫我…/我习惯…/我喜欢…/我不吃…/我对…过敏」写画像不执行不落 L3 + CLI `profile show|edit|set`；`test_owner_profile.py` 53/53
 - [x] 对话与动手一条流（v0.32.0，add-chat-act-stream）：实时对话 `desktop_task` 异步回执「收到，我开始做了」+ 后台执行 + `[任务进展]/[任务完成]/[任务失败]` 旁白口语播报（忙时排队）+ AEC 插话取消任务不再播报；`--chat-tasks async|sync`（默认 async）；`test_realtime_chat.py` 165/165
 - [x] 执行中真改口·续做（v0.33.0，add-midtask-redirect）：`command_mailbox.amend` 拼「原任务+改口+当前屏幕状态继续」；`Bridge.last_task_text`/`_redirect_count`，刹停旧任务后续做、trace `改口续做`、`[改口] 承接` 日志；连续改口 >3 次降级普通排队；`test_mailbox_redirect.py` 29/29
-- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · P1-2 face-identity 人脸身份 ✅ · P1-3 memory-auto-sync 自动同步 ✅；P2-1 `add-desktop-shell` 桌面壳 ✅ · P2-2 `add-confirm-gate` 确认闸 ✅ · P2-3 `add-bench-suite` 基准评测 ✅（路线 10/10 全部交付归档）
+- [ ] 对标 SkyDive 追赶路线（2026-12-23 立项，按 P0→P1→P2 执行）：P0-0 engine-profiles ✅ · P0-1 pulse-sense ✅ · P0-2 chat-act-stream ✅ · P0-3 midtask-redirect ✅；P1-1 owner-profile-slot 画像槽 ✅ · P1-2 face-identity 人脸身份 ✅ · P1-3 memory-auto-sync 自动同步 ✅；P2-1 `add-desktop-shell` 桌面壳 ✅ · P2-2 `add-confirm-gate` 确认闸 ✅ · P2-3 `add-bench-suite` 基准评测 ✅（路线 10/10 全部交付归档）；S1 加速 `add-smart-wait-speedup` 智能等待 + 截图减负 ✅
 - [x] Harness 编排优化（v0.13.0，add-harness-orchestration）：分段打点（耳朵→闸门→声纹→记忆→执行→播报→落档）、`[编排]`/`[编排汇总]`、JSONL trace、可插拔播报出口、`eval_harness.py` 离线评测
 - [x] 播报接真实 TTS（v0.14.0，add-tts-announcer）：`tts_providers.py` 提供方契约（edge 在线 / sapi 离线自动降级 + 缓存 + 失败兜底）、`--announce tts`、播报期间耳朵静音防回声、`register_announcer` 可插拔出口
 - [x] 播报热停（v0.15.0，add-tts-hotstop）：播报中半开耳朵、短句停词立刻掐播报（分块播放 + stop 事件 ~0.1-0.25s）、回声排除、吞句窗、`--tts-interrupt on|off`

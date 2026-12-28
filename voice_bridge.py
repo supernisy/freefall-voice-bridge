@@ -3138,6 +3138,32 @@ def apply_settings(args, cfg):
         args.pulse_max_turns = max(1, min(30, int(pmt)))
     except (TypeError, ValueError):
         args.pulse_max_turns = 12
+    # S1 加速：智能等待（wait 看到画面变化并稳定即继续）+ 截图减负（长边/JPEG 质量）
+    # 优先级：CLI > 发动机档位 > bridge.toml > 默认（1280 / 70 / 开）
+    swv = getattr(args, "smart_wait", None)
+    if swv is None:
+        swv = (engd or {}).get("smart_wait")
+    if swv is None:
+        swv = cfg.get("smart_wait", "on")
+    args.smart_wait = "on" if str(swv).strip().lower() in ("on", "true", "1", "yes", "开") else "off"
+    mev = getattr(args, "max_edge", None)
+    if mev is None:
+        mev = (engd or {}).get("max_edge")
+    if mev is None:
+        mev = cfg.get("max_edge", 1280)
+    try:
+        args.max_edge = max(320, min(2560, int(mev)))
+    except (TypeError, ValueError):
+        args.max_edge = 1280
+    jqv = getattr(args, "jpeg_quality", None)
+    if jqv is None:
+        jqv = (engd or {}).get("jpeg_quality")
+    if jqv is None:
+        jqv = cfg.get("jpeg_quality", 70)
+    try:
+        args.jpeg_quality = max(30, min(95, int(jqv)))
+    except (TypeError, ValueError):
+        args.jpeg_quality = 70
     # 会话工作记忆（add-session-working-memory）：on|off 默认 on；轮数/有效期 CLI > toml > 默认
     wv = getattr(args, "workmem", None)
     if wv is None:
@@ -3400,6 +3426,9 @@ def apply_settings(args, cfg):
             "pulse_fps": getattr(args, "pulse_fps", 3.0),
             "pulse_change_thr": getattr(args, "pulse_change_thr", 1.0),
             "pulse_max_turns": getattr(args, "pulse_max_turns", 12),
+            "smart_wait": getattr(args, "smart_wait", "on"),
+            "max_edge": getattr(args, "max_edge", 1280),
+            "jpeg_quality": getattr(args, "jpeg_quality", 70),
             "workmem": args.workmem,
             "workmem_turns": args.workmem_turns, "workmem_ttl": args.workmem_ttl,
             "asr": args.asr, "asr_model": args.asr_model,
@@ -3509,6 +3538,12 @@ def main():
     ap.add_argument("--kws-model", default=None, help="KWS 模型目录(默认自动找 models/ 下的 kws 模型)")
     ap.add_argument("--roi", choices=("on", "off"), default=None,
                     help="ROI 裁剪送视觉(默认 bridge.toml 或 on)：inspect 区域 → 下一轮裁 ROI + 320 缩略图省 vision token")
+    ap.add_argument("--smart-wait", choices=("on", "off"), default=None,
+                    help="智能等待(默认 bridge.toml 或 on)：wait MS 看到画面变化并稳定即继续，最多等满 MS；off=原样干等")
+    ap.add_argument("--max-edge", type=int, default=None,
+                    help="截图长边上限像素 320~2560(默认 bridge.toml 或 1280；越小越省 token/流量)")
+    ap.add_argument("--jpeg-quality", type=int, default=None,
+                    help="截图 JPEG 质量 30~95(默认 bridge.toml 或 70)")
     ap.add_argument("--asr", choices=("dashscope", "local"), default=None,
                     help="输入层 ASR 通道(默认 bridge.toml 或 dashscope)：dashscope=云端实时 WS；local=本地 SenseVoice 离线(CPU 无 key)")
     ap.add_argument("--asr-model", default=None,
@@ -3631,6 +3666,7 @@ def main():
               f"唤醒词={'/'.join(eff['wake']) or '关'}({eff['wake_src']}) "
               f"跟进={eff['followup_sec']:.0f}s 拼接={eff['wake_join_sec']:.0f}s "
               f"vad_thr={eff['vad_thr']} kws={eff['kws']} roi={eff['roi']} mem={eff['mem']} "
+              f"smart_wait={eff.get('smart_wait', 'on')} shot={eff.get('max_edge', 1280)}x{eff.get('jpeg_quality', 70)} "
               f"asr={eff['asr']} planner={eff['planner_model']} "
               f"workmem={eff['workmem']}({eff['workmem_turns']}轮/{eff['workmem_ttl']:.0f}s) "
               f"engine={eff.get('engine') or '-'} executor={eff['executor']} "

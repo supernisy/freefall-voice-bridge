@@ -140,6 +140,22 @@ class FreefallExecutor(Executor):
         prev_pp = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = hook + (os.pathsep + prev_pp if prev_pp else "")
         env["FREEFALL_ROI"] = getattr(args, "roi", "on")
+        # S1 加速：智能等待（wait MS → 画面变化并稳定即继续，最多等满）
+        sw = str(getattr(args, "smart_wait", "on") or "on").strip().lower()
+        env["FREEFALL_SMART_WAIT"] = "on" if sw in ("on", "true", "1", "yes", "开") else "off"
+        # 截图减负（freefall 配置读取 FREEFALL_<字段名>）：长边上限 / JPEG 质量
+        me = getattr(args, "max_edge", None)
+        if me:
+            try:
+                env["FREEFALL_MAX_EDGE"] = str(int(me))
+            except (TypeError, ValueError):
+                pass
+        jq = getattr(args, "jpeg_quality", None)
+        if jq:
+            try:
+                env["FREEFALL_JPEG_QUALITY"] = str(int(jq))
+            except (TypeError, ValueError):
+                pass
         return env, plan
 
     def run(self, text, bridge):
@@ -168,7 +184,7 @@ class FreefallExecutor(Executor):
             # gate 行只在被拒时展示（allow 太刷屏），其余关键行实时滚动
             if "gate:" in clean and not any(k in clean for k in ("deny", "refus", "blocked")):
                 continue
-            if any(k in clean for k in ("task:", "cmd ", "result:", "turn ", "error", "Error", "ROI")):
+            if any(k in clean for k in ("task:", "cmd ", "result:", "turn ", "error", "Error", "ROI", "[等待]")):
                 print("  " + clean[:175], flush=True)
         rc = p.wait(timeout=180)
         if blocked:
@@ -480,7 +496,7 @@ class PulseExecutor(Executor):
 #    换发动机（执行器 + 大脑 + 网关 + key）只改一个档位名，语音层零改动
 # ============================================================
 _ENGINE_FIELDS = ("executor", "planner_model", "planner_base_url", "planner_key_env",
-                  "skydive_cmd", "note")
+                  "skydive_cmd", "smart_wait", "max_edge", "jpeg_quality", "note")
 DEFAULT_ENGINES = {
     "freefall": {"executor": "freefall", "planner_model": DEFAULT_PLANNER_MODEL,
                  "planner_base_url": DEFAULT_PLANNER_BASE_URL,
@@ -490,6 +506,10 @@ DEFAULT_ENGINES = {
                      "planner_base_url": DEFAULT_PLANNER_BASE_URL,
                      "planner_key_env": DEFAULT_PLANNER_KEY_ENV,
                      "note": "同 freefall 但大脑换 qwen4-max（慢而强，视觉+工具调用）"},
+    "pulse": {"executor": "pulse", "planner_model": DEFAULT_PLANNER_MODEL,
+              "planner_base_url": DEFAULT_PLANNER_BASE_URL,
+              "planner_key_env": DEFAULT_PLANNER_KEY_ENV,
+              "note": "流式看屏执行器：持续抓帧+变化门控+JSON 动作循环（add-pulse-sense）"},
     "skydive": {"executor": "skydive", "planner_model": DEFAULT_PLANNER_MODEL,
                 "planner_base_url": DEFAULT_PLANNER_BASE_URL,
                 "planner_key_env": DEFAULT_PLANNER_KEY_ENV,
